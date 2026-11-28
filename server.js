@@ -1087,6 +1087,11 @@ app.put(['/api/transactions/:id', '/api/admin/transactions/:id'], authenticateTo
 // ==============================================================================
 app.get(['/api/users', '/api/admin/users'], authenticateToken, async (req, res) => {
   try {
+    const actorRole = (req.user?.role || '').toUpperCase();
+    if (actorRole !== 'ADMIN') {
+      return res.status(403).json({ error: 'صلاحية استعراض قائمة المستخدمين محصورة بمدير النظام Admin فقط' });
+    }
+
     const result = await pool.query(
       `SELECT u.user_id, u.username, u.full_name, u.role, u.department_id, u.unit, u.is_active, 
               u.is_read_only, u.can_add_transaction, u.is_department_manager, 
@@ -1516,12 +1521,15 @@ const handleVehicleUpdate = async (req, res) => {
 app.put(['/api/vehicles/:id', '/api/admin/vehicles/:id'], authenticateToken, handleVehicleUpdate);
 app.post(['/api/admin/vehicles/update', '/api/vehicles/update', '/api/admin/vehicles/:id/update', '/api/vehicles/:id/update'], authenticateToken, handleVehicleUpdate);
 
-// إضافة عجلة جديدة (Admin & Management)
+// إضافة عجلة جديدة (Admin Only)
 app.post(['/api/vehicles', '/api/admin/vehicles', '/api/admin/vehicles/add'], authenticateToken, async (req, res) => {
   try {
     const actor = req.user;
     const actorRole = (actor.role || '').toUpperCase();
-    const isManager = isManagementOrAdmin(actorRole);
+    if (actorRole !== 'ADMIN') {
+      return res.status(403).json({ error: 'صلاحية إضافة عجلة جديدة محصورة بمدير النظام Admin فقط' });
+    }
+
     let userDept = actor.assigned_department_id || actor.department_id;
 
     const { vehicle_id, id, plate_number, plate, vehicle_type, department_id, current_km, is_active } = req.body;
@@ -1530,7 +1538,7 @@ app.post(['/api/vehicles', '/api/admin/vehicles', '/api/admin/vehicles/add'], au
       return res.status(400).json({ error: 'يرجى إدخال رقم العجلة أو اللوحة' });
     }
 
-    let rawDept = isManager ? (department_id || req.body.department || userDept || null) : (userDept || department_id || null);
+    let rawDept = department_id || req.body.department || userDept || null;
     let resolvedDept = rawDept ? String(rawDept).trim() : null;
     if (resolvedDept) {
       try {
@@ -2341,7 +2349,29 @@ app.post(['/api/deleted-records/:id/restore', '/api/admin/recycle-bin/restore'],
 // ==============================================================================
 app.get(['/api/departments', '/api/admin/departments'], async (req, res) => {
   try {
-    const result = await pool.query('SELECT * FROM departments WHERE is_deleted = FALSE ORDER BY created_at DESC');
+    // استخراج هوية المستخدم اختيارياً من الرمز المميز لتقييد العرض حسب الصلاحية
+    let userDept = null;
+    let actorRole = null;
+    const authHeader = req.headers['authorization'];
+    const token = authHeader && authHeader.split(' ')[1];
+    if (token) {
+      try {
+        const decoded = jwt.decode(token);
+        if (decoded) {
+          actorRole = (decoded.role || '').toUpperCase();
+          userDept = decoded.assigned_department_id || decoded.department_id;
+        }
+      } catch (_) {}
+    }
+
+    let query = 'SELECT * FROM departments WHERE is_deleted = FALSE';
+    const params = [];
+    if ((actorRole === 'DEPARTMENT_HEAD' || actorRole === 'USER') && userDept) {
+      params.push(userDept);
+      query += ` AND (department_id = $1 OR LOWER(name) = LOWER($1))`;
+    }
+    query += ' ORDER BY created_at DESC';
+    const result = await pool.query(query, params);
     res.json({ success: true, data: result.rows, departments: result.rows });
   } catch (err) {
     res.status(500).json({ error: 'فشل جلب الأقسام' });
@@ -2386,9 +2416,18 @@ app.get('/api/sync', authenticateToken, async (req, res) => {
     const actorRole = (actor.role || '').toUpperCase();
     const actorId = actor.id || actor.user_id;
 
-    const depts = await pool.query('SELECT * FROM departments WHERE is_deleted = FALSE ORDER BY created_at DESC');
+    // 1. عزل الأقسام في المزامنة (مسؤول القسم يرى قسمه فقط):
+    let deptQuery = 'SELECT * FROM departments WHERE is_deleted = FALSE';
+    const deptParams = [];
+    if ((actorRole === 'DEPARTMENT_HEAD' || actorRole === 'USER') && (actor.assigned_department_id || actor.department_id)) {
+      const userDept = actor.assigned_department_id || actor.department_id;
+      deptParams.push(userDept);
+      deptQuery += ` AND (department_id = $${deptParams.length} OR LOWER(name) = LOWER($${deptParams.length}))`;
+    }
+    deptQuery += ' ORDER BY created_at DESC';
+    const depts = await pool.query(deptQuery, deptParams);
     
-    // عزل العجلات في المزامنة:
+    // 2. عزل العجلات في المزامنة:
     let vehQuery = 'SELECT * FROM vehicles WHERE is_deleted = FALSE';
     const vehParams = [];
     if (actorRole === 'USER') {
@@ -2401,18 +2440,24 @@ app.get('/api/sync', authenticateToken, async (req, res) => {
     } else if (actorRole === 'DEPARTMENT_HEAD') {
       const dept = actor.assigned_department_id || actor.department_id;
       vehParams.push(dept);
-      vehQuery += ` AND department_id = $${vehParams.length}`;
+      vehQuery += ` AND (department_id = $${vehParams.length} OR department_id IN (SELECT department_id FROM departments WHERE LOWER(name) = LOWER($${vehParams.length})))`;
     }
     vehQuery += ' ORDER BY plate_number ASC';
     const vehs = await pool.query(vehQuery, vehParams);
 
-    const users = await pool.query(
-      `SELECT user_id, username, full_name, department_id, unit, role, is_active,
-              is_read_only, can_add_transaction, is_department_manager, assigned_department_id,
-              can_add_dept_members_transactions, is_deleted, created_at
-       FROM users WHERE is_deleted = FALSE ORDER BY created_at DESC`
-    );
+    // 3. عزل وحجب قائمة المستخدمين بالكامل (محصورة بمدير النظام Admin فقط):
+    let userRows = [];
+    if (actorRole === 'ADMIN') {
+      const users = await pool.query(
+        `SELECT user_id, username, full_name, department_id, unit, role, is_active,
+                is_read_only, can_add_transaction, is_department_manager, assigned_department_id,
+                can_add_dept_members_transactions, is_deleted, created_at
+         FROM users WHERE is_deleted = FALSE ORDER BY created_at DESC`
+      );
+      userRows = users.rows;
+    }
 
+    // 4. عزل المعاملات:
     let txQuery = `
       SELECT t.*, u.full_name as user_name, d.name as department_name
       FROM transactions t
@@ -2427,7 +2472,7 @@ app.get('/api/sync', authenticateToken, async (req, res) => {
     } else if (actorRole === 'DEPARTMENT_HEAD') {
       const dept = actor.assigned_department_id || actor.department_id;
       txParams.push(dept);
-      txQuery += ` AND t.department_id = $${txParams.length}`;
+      txQuery += ` AND (t.department_id = $${txParams.length} OR LOWER(d.name) = LOWER($${txParams.length}))`;
     }
     txQuery += ` ORDER BY t.created_at DESC LIMIT 1000`;
     const txs = await pool.query(txQuery, txParams);
@@ -2437,7 +2482,7 @@ app.get('/api/sync', authenticateToken, async (req, res) => {
       server_time: new Date().toISOString(),
       departments: depts.rows,
       vehicles: vehs.rows,
-      users: users.rows,
+      users: userRows,
       transactions: txs.rows
     });
   } catch (err) {
