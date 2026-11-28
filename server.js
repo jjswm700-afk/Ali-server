@@ -45,6 +45,91 @@ pool.on('connect', (client) => {
   client.query("SET client_encoding TO 'UTF8';").catch(() => {});
 });
 
+// ==============================================================================
+// إعداد وتفعيل مكتبة Firebase Admin للإشعارات الفورية (FCM)
+// ==============================================================================
+let firebaseAdmin = null;
+try {
+  const admin = require('firebase-admin');
+  if (process.env.FIREBASE_SERVICE_ACCOUNT) {
+    let serviceAccount;
+    try {
+      serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+    } catch (_) {
+      serviceAccount = require(process.env.FIREBASE_SERVICE_ACCOUNT);
+    }
+    admin.initializeApp({
+      credential: admin.credential.cert(serviceAccount)
+    });
+    firebaseAdmin = admin;
+    console.log('Firebase Admin SDK initialized successfully via FIREBASE_SERVICE_ACCOUNT.');
+  } else {
+    try {
+      admin.initializeApp();
+      firebaseAdmin = admin;
+      console.log('Firebase Admin SDK initialized with default application credentials.');
+    } catch (e) {
+      console.log('Firebase Admin SDK standby: waiting for FIREBASE_SERVICE_ACCOUNT configuration.');
+    }
+  }
+} catch (e) {
+  console.log('Firebase Admin module standby:', e.message);
+}
+
+// دالة إرسال الإشعارات الفورية (FCM Push Notifications) بأولوية عالية
+async function sendPushNotification({ userIds, departmentId, role, title, body, data = {} }) {
+  if (!firebaseAdmin) return;
+  try {
+    let tokenQuery = '';
+    const tokenParams = [];
+
+    if (userIds && userIds.length > 0) {
+      tokenParams.push(userIds);
+      tokenQuery = `SELECT DISTINCT fcm_token FROM users WHERE user_id = ANY($1) AND fcm_token IS NOT NULL AND fcm_token != ''`;
+    } else if (departmentId) {
+      tokenParams.push(departmentId);
+      tokenQuery = `SELECT DISTINCT fcm_token FROM users WHERE (department_id = $1 OR assigned_department_id = $1) AND fcm_token IS NOT NULL AND fcm_token != ''`;
+      if (role) {
+        tokenParams.push(role.toUpperCase());
+        tokenQuery += ` AND UPPER(role) = $2`;
+      }
+    } else if (role) {
+      tokenParams.push(role.toUpperCase());
+      tokenQuery = `SELECT DISTINCT fcm_token FROM users WHERE UPPER(role) = $1 AND fcm_token IS NOT NULL AND fcm_token != ''`;
+    }
+
+    if (!tokenQuery) return;
+    const tokenRes = await pool.query(tokenQuery, tokenParams);
+    const tokens = tokenRes.rows.map(r => r.fcm_token).filter(t => Boolean(t));
+    if (tokens.length === 0) return;
+
+    const message = {
+      tokens,
+      notification: {
+        title: title || 'إشعار صيانة العجلات 🔔',
+        body: body || ''
+      },
+      data: {
+        ...data,
+        click_action: 'FLUTTER_NOTIFICATION_CLICK'
+      },
+      android: {
+        priority: 'high',
+        notification: {
+          sound: 'urgent_alert',
+          channelId: 'wheel_fleet_channel_urgent_alert',
+          visibility: 'public'
+        }
+      }
+    };
+
+    const response = await firebaseAdmin.messaging().sendEachForMulticast(message);
+    console.log(`FCM Multicast dispatched: ${response.successCount} succeeded, ${response.failureCount} failed.`);
+  } catch (err) {
+    console.warn('FCM Multicast Warning:', err.message);
+  }
+}
+
 // دالة التحقق من صلاحيات الإدارة أو مدير النظام (ADMIN & MANAGEMENT)
 function isManagementOrAdmin(role) {
   const r = (role || '').toUpperCase();
@@ -78,6 +163,7 @@ async function ensureTables() {
       ALTER TABLE notifications ADD COLUMN IF NOT EXISTS sender_name TEXT;
       ALTER TABLE notifications ADD COLUMN IF NOT EXISTS read_by JSONB DEFAULT '[]'::jsonb;
       CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, is_read);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_token TEXT;
     `);
   } catch (e) { console.warn('Notifications Table Init:', e.message); }
 
@@ -347,38 +433,20 @@ async function checkAndTriggerOverdueAlerts(wheelId, currentMileage, submitterUs
         const alertPurpose = 'استحقاق صيانة دورية';
         const alertMessage = `تنبيه استحقاق صيانة: العجلة رقم [${wheelId}] تجاوزت المسافة الافتراضية المحددة لصيانة [${categoryName}] (العداد الحالي: [${curKm}] كم / المستحق: [${dueKm}] كم)، يرجى فحصها وإجراء الصيانة اللازمة.`;
 
-        // إرسال للمستخدم مقدم المعاملة
-        if (submitterUserId) {
+        // إرسال لمسؤول القسم التابع له العجلة حصراً (حسب وثيقة الصلاحيات الصارمة)
+        for (const headId of deptHeadIds) {
           await sendNotification(
-            submitterUserId,
+            headId,
             excludeTxId,
             alertTitle,
             alertPurpose,
             alertMessage,
             'WARNING',
             'TARGET_USER',
-            submitterUserId,
+            headId,
             'SYSTEM',
             'منظومة الصيانة الذكية'
           );
-        }
-
-        // إرسال لمسؤول القسم التابع له العجلة
-        for (const headId of deptHeadIds) {
-          if (headId !== submitterUserId) {
-            await sendNotification(
-              headId,
-              excludeTxId,
-              alertTitle,
-              alertPurpose,
-              alertMessage,
-              'WARNING',
-              'TARGET_USER',
-              headId,
-              'SYSTEM',
-              'منظومة الصيانة الذكية'
-            );
-          }
         }
 
         // إرسال لإدارة النظام (ADMIN & MANAGEMENT) - v7.0
@@ -389,7 +457,7 @@ async function checkAndTriggerOverdueAlerts(wheelId, currentMileage, submitterUs
                AND is_active = TRUE AND (is_deleted = FALSE OR is_deleted IS NULL)`
           );
           for (const adm of adminUsersRes.rows) {
-            if (adm.user_id !== submitterUserId && !deptHeadIds.includes(adm.user_id)) {
+            if (!deptHeadIds.includes(adm.user_id)) {
               await sendNotification(
                 adm.user_id,
                 excludeTxId,
@@ -407,6 +475,24 @@ async function checkAndTriggerOverdueAlerts(wheelId, currentMileage, submitterUs
         } catch (eAdm) {
           console.warn('Overdue Admin notification dispatch error:', eAdm.message);
         }
+
+        // إرسال إشعار فوري FCM لمسؤولي القسم والمدير العام
+        try {
+          if (deptHeadIds.length > 0) {
+            sendPushNotification({
+              userIds: deptHeadIds,
+              title: alertTitle,
+              body: alertMessage,
+              data: { type: 'MAINTENANCE_DUE', wheel_id: String(wheelId) }
+            }).catch(() => {});
+          }
+          sendPushNotification({
+            role: 'ADMIN',
+            title: alertTitle,
+            body: alertMessage,
+            data: { type: 'MAINTENANCE_DUE', wheel_id: String(wheelId) }
+          }).catch(() => {});
+        } catch (_) {}
       }
     }
   } catch (err) {
@@ -487,6 +573,10 @@ app.post(['/api/auth/login', '/api/login'], async (req, res) => {
     };
 
     const token = jwt.sign(payload, JWT_SECRET, { expiresIn: JWT_EXPIRES_IN });
+
+    if (req.body.fcm_token) {
+      pool.query('UPDATE users SET fcm_token = $1 WHERE user_id = $2', [String(req.body.fcm_token).trim(), user.user_id]).catch(() => {});
+    }
 
     try {
       await pool.query('UPDATE users SET last_login_at = NOW() WHERE user_id = $1', [user.user_id]);
@@ -692,6 +782,12 @@ app.post('/api/transactions', authenticateToken, async (req, res) => {
         `تم رفع طلب صيانة جديد للعجلة [${primaryWheel}] بواسطة (${user.full_name}) بانتظار تدقيق الوصل.`
       );
     }
+    sendPushNotification({
+      role: 'AUDITOR',
+      title: 'معاملة جديدة بانتظار التدقيق 📋',
+      body: `تم رفع طلب صيانة جديد للعجلة [${primaryWheel}] بواسطة (${user.full_name}).`,
+      data: { type: 'PENDING_AUDITOR', transaction_id: txId }
+    }).catch(() => {});
 
     // إرسال إشعار فوري لمسؤول قسم الموظف (DEPARTMENT_HEAD) لمتابعة طلبات موظفيه
     try {
@@ -713,6 +809,14 @@ app.post('/api/transactions', authenticateToken, async (req, res) => {
             `قام الموظف (${user.full_name}) برفع طلب صيانة جديد للعجلة [${primaryWheel}].`
           );
         }
+      }
+      if (deptHeads.rows.length > 0) {
+        sendPushNotification({
+          userIds: deptHeads.rows.map(dh => dh.user_id).filter(id => id !== actorId),
+          title: 'طلب صيانة جديد من موظفي القسم 🚗',
+          body: `قام الموظف (${user.full_name}) برفع طلب صيانة جديد للعجلة [${primaryWheel}].`,
+          data: { type: 'NEW_TRANSACTION', transaction_id: txId }
+        }).catch(() => {});
       }
     } catch (_) {}
 
@@ -884,6 +988,19 @@ app.post(['/api/auditor/transactions/:id/review', '/api/transactions/:id/review'
         );
       }
 
+      sendPushNotification({
+        role: 'ADMIN',
+        title: 'معاملة جديدة بانتظار الاعتماد المالي 💰',
+        body: `أحال المدقق معاملة العجلة [${tx.wheel_id}] بانتظار تحديد التكلفة والاعتماد النهائي.`,
+        data: { type: 'PENDING_ADMIN', transaction_id: txId }
+      });
+      sendPushNotification({
+        userIds: [tx.user_id],
+        title: 'تم تدقيق المعاملة بنجاح ✅',
+        body: `تمت موافقة المدقق على معاملة العجلة [${tx.wheel_id}] وأُحيلت للإدارة للاعتماد المالي والإداري.`,
+        data: { type: 'AUDITOR_APPROVE', transaction_id: txId }
+      });
+
       await logAudit('AUDITOR_APPROVE', 'transactions', txId, actor.id || actor.user_id, actor.full_name, { note: finalNote });
       return res.json({ success: true, message: 'تمت موافقة المدقق وإحالة المعاملة للإدارة بنجاح', transaction: updRes.rows[0] });
 
@@ -913,6 +1030,13 @@ app.post(['/api/auditor/transactions/:id/review', '/api/transactions/:id/review'
         'ملاحظة تدقيق',
         `تمت إعادة معاملة العجلة [${tx.wheel_id}] من قبل المدقق مع الملاحظة التالية: "${finalNote}".`
       );
+
+      sendPushNotification({
+        userIds: [tx.user_id],
+        title: 'إعادة المعاملة من قبل المدقق ⚠️',
+        body: `تمت إعادة معاملة العجلة [${tx.wheel_id}] من قبل المدقق مع الملاحظة التالية: "${finalNote}".`,
+        data: { type: 'AUDITOR_REJECT', transaction_id: txId }
+      });
 
       await logAudit('AUDITOR_REJECT', 'transactions', txId, actor.id || actor.user_id, actor.full_name, { note: finalNote });
       return res.json({ success: true, message: 'تمت إعادة المعاملة وإشعار المستخدم بملاحظة التدقيق', transaction: updRes.rows[0] });
@@ -987,6 +1111,13 @@ app.post(['/api/admin/transactions/:id/review', '/api/management/transactions/:i
         `تم اعتماد معاملة العجلة [${tx.wheel_id}] نهائياً من قبل الإدارة بمبلغ (${costVal.toLocaleString()} د.ع).`
       );
 
+      sendPushNotification({
+        userIds: [tx.user_id],
+        title: 'تم اعتماد المعاملة نهائياً 🏁',
+        body: `تم اعتماد معاملة العجلة [${tx.wheel_id}] نهائياً بمبلغ (${costVal.toLocaleString()} د.ع).`,
+        data: { type: 'ADMIN_APPROVE', transaction_id: txId }
+      });
+
       // إشعار لمسؤول القسم التابع له العجلة
       try {
         const dHeads = await pool.query(
@@ -1007,6 +1138,14 @@ app.post(['/api/admin/transactions/:id/review', '/api/management/transactions/:i
               `تم اعتماد معاملة العجلة [${tx.wheel_id}] التابعة لقسمكم نهائياً بمبلغ (${costVal.toLocaleString()} د.ع).`
             );
           }
+        }
+        if (dHeads.rows.length > 0) {
+          sendPushNotification({
+            userIds: dHeads.rows.map(dh => dh.user_id).filter(id => id !== tx.user_id),
+            title: 'اعتماد معاملة صيانة للقسم 🏁',
+            body: `تم اعتماد معاملة العجلة [${tx.wheel_id}] التابعة لقسمكم نهائياً بمبلغ (${costVal.toLocaleString()} د.ع).`,
+            data: { type: 'DEPT_TX_APPROVED', transaction_id: txId }
+          });
         }
       } catch (_) {}
 
@@ -1041,6 +1180,13 @@ app.post(['/api/admin/transactions/:id/review', '/api/management/transactions/:i
         `تم رفض معاملة العجلة [${tx.wheel_id}] من قبل الإدارة. سبب الرفض: "${finalNote}".`
       );
 
+      sendPushNotification({
+        userIds: [tx.user_id],
+        title: 'رفض المعاملة من قبل الإدارة ❌',
+        body: `تم رفض معاملة العجلة [${tx.wheel_id}] من قبل الإدارة: "${finalNote}".`,
+        data: { type: 'ADMIN_REJECT', transaction_id: txId }
+      });
+
       // إشعار لمسؤول القسم التابع له العجلة
       try {
         const dHeads = await pool.query(
@@ -1061,6 +1207,14 @@ app.post(['/api/admin/transactions/:id/review', '/api/management/transactions/:i
               `تم رفض معاملة العجلة [${tx.wheel_id}] التابعة لقسمكم من قبل الإدارة. سبب الرفض: "${finalNote}".`
             );
           }
+        }
+        if (dHeads.rows.length > 0) {
+          sendPushNotification({
+            userIds: dHeads.rows.map(dh => dh.user_id).filter(id => id !== tx.user_id),
+            title: 'رفض معاملة صيانة للقسم ❌',
+            body: `تم رفض معاملة العجلة [${tx.wheel_id}] التابعة لقسمكم من قبل الإدارة: "${finalNote}".`,
+            data: { type: 'DEPT_TX_REJECTED', transaction_id: txId }
+          });
         }
       } catch (_) {}
 
@@ -2151,6 +2305,14 @@ app.post('/api/notifications', authenticateToken, async (req, res) => {
       ]
     );
 
+    sendPushNotification({
+      userIds: finalTargetType === 'TARGET_USER' ? [finalTargetId] : undefined,
+      departmentId: finalTargetType === 'TARGET_DEPARTMENT' ? finalTargetId : undefined,
+      title: title.trim(),
+      body: message.trim(),
+      data: { type: 'BROADCAST', notification_id: notifId }
+    }).catch(() => {});
+
     res.json({
       success: true,
       message: 'تم إرسال الإشعار بنجاح 🔔',
@@ -2310,6 +2472,86 @@ app.post('/api/notifications/read-all', authenticateToken, async (req, res) => {
     res.json({ success: true, message: 'تم تعليم كافة الإشعارات كمقروءة' });
   } catch (err) {
     res.status(500).json({ error: 'فشل تحديث الإشعارات' });
+  }
+});
+
+// حفظ أو تحديث رمز جهاز المستخدم (FCM Token)
+app.post(['/api/users/fcm-token', '/api/users/fcm_token'], authenticateToken, async (req, res) => {
+  try {
+    const userId = req.user.id || req.user.user_id;
+    const { fcm_token } = req.body;
+    if (!fcm_token) {
+      return res.status(400).json({ success: false, error: 'رمز الجهاز (FCM Token) مطلوب' });
+    }
+    await pool.query(
+      `UPDATE users SET fcm_token = $1 WHERE user_id = $2 OR id::text = $2`,
+      [String(fcm_token).trim(), userId]
+    );
+    res.json({ success: true, message: 'تم حفظ وتحديث رمز الإشعارات (FCM Token) بنجاح 📲' });
+  } catch (err) {
+    console.error('Update FCM Token Error:', err);
+    res.status(500).json({ success: false, error: 'فشل حفظ رمز الإشعارات', details: err.message });
+  }
+});
+
+// حذف إشعار محدد - محصور بمدير النظام Admin حصراً
+app.delete('/api/notifications/:id', authenticateToken, async (req, res) => {
+  try {
+    const actorRole = (req.user?.role || '').toUpperCase();
+    if (actorRole !== 'ADMIN') {
+      return res.status(403).json({
+        success: false,
+        error: 'غير مصرح لك بحذف الإشعارات، هذه الصلاحية لمدير النظام (Admin) فقط'
+      });
+    }
+
+    const notifId = req.params.id;
+    const result = await pool.query(
+      `DELETE FROM notifications 
+       WHERE notification_id = $1 OR id::text = $1 
+       RETURNING *`,
+      [notifId]
+    );
+
+    if (result.rowCount === 0) {
+      return res.status(404).json({
+        success: false,
+        error: 'لم يتم العثور على الإشعار المطلوب أو تم حذفه مسبقاً'
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'تم حذف الإشعار بنجاح ✅',
+      deleted_id: notifId
+    });
+  } catch (err) {
+    console.error('Delete Notification Error:', err);
+    res.status(500).json({ success: false, error: 'فشل حذف الإشعار', details: err.message });
+  }
+});
+
+// حذف جميع الإشعارات - محصور بمدير النظام Admin حصراً
+app.delete('/api/notifications', authenticateToken, async (req, res) => {
+  try {
+    const actorRole = (req.user?.role || '').toUpperCase();
+    if (actorRole !== 'ADMIN') {
+      return res.status(403).json({
+        success: false,
+        error: 'غير مصرح لك بحذف الإشعارات، هذه الصلاحية لمدير النظام (Admin) فقط'
+      });
+    }
+
+    const result = await pool.query(`DELETE FROM notifications`);
+
+    res.json({
+      success: true,
+      message: `تم حذف جميع الإشعارات بنجاح (${result.rowCount} إشعار) ✅`,
+      deleted_count: result.rowCount
+    });
+  } catch (err) {
+    console.error('Delete All Notifications Error:', err);
+    res.status(500).json({ success: false, error: 'فشل حذف جميع الإشعارات', details: err.message });
   }
 });
 
