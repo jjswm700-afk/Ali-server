@@ -20,7 +20,7 @@ app.use(cors({
 }));
 
 // رفع حد استقبال البيانات لدعم صور الفواتير والمركبات المرفقة بدقة عالية
-const bodyLimit = process.env.BODY_LIMIT || '25mb';
+const bodyLimit = process.env.BODY_LIMIT || '50mb';
 app.use(express.json({ limit: bodyLimit }));
 app.use(express.urlencoded({ extended: true, limit: bodyLimit }));
 
@@ -1231,12 +1231,22 @@ const handleUserUpdate = async (req, res) => {
       updates.push(`role = $${idx++}`);
       values.push(role);
     }
-    if (department_id !== undefined) {
+    const targetDept = department_id !== undefined ? department_id : (req.body.department !== undefined ? req.body.department : undefined);
+    if (targetDept !== undefined) {
+      let finalDeptId = targetDept ? String(targetDept).trim() : null;
+      if (finalDeptId) {
+        try {
+          const deptCheck = await pool.query('SELECT department_id FROM departments WHERE department_id = $1 OR LOWER(name) = LOWER($1)', [finalDeptId]);
+          if (deptCheck.rows.length > 0) {
+            finalDeptId = deptCheck.rows[0].department_id;
+          }
+        } catch (_) {}
+      }
       updates.push(`department_id = $${idx++}`);
-      values.push(department_id || null);
-      if (assigned_department_id === undefined) {
+      values.push(finalDeptId || null);
+      if (assigned_department_id === undefined && req.body.assigned_department === undefined) {
         updates.push(`assigned_department_id = $${idx++}`);
-        values.push(department_id || null);
+        values.push(finalDeptId || null);
       }
     }
     if (unit !== undefined) {
@@ -1259,9 +1269,19 @@ const handleUserUpdate = async (req, res) => {
       updates.push(`is_department_manager = $${idx++}`);
       values.push(Boolean(is_department_manager));
     }
-    if (assigned_department_id !== undefined) {
+    const targetAssignedDept = assigned_department_id !== undefined ? assigned_department_id : (req.body.assigned_department !== undefined ? req.body.assigned_department : undefined);
+    if (targetAssignedDept !== undefined) {
+      let finalAssignedDeptId = targetAssignedDept ? String(targetAssignedDept).trim() : null;
+      if (finalAssignedDeptId) {
+        try {
+          const deptCheck = await pool.query('SELECT department_id FROM departments WHERE department_id = $1 OR LOWER(name) = LOWER($1)', [finalAssignedDeptId]);
+          if (deptCheck.rows.length > 0) {
+            finalAssignedDeptId = deptCheck.rows[0].department_id;
+          }
+        } catch (_) {}
+      }
       updates.push(`assigned_department_id = $${idx++}`);
-      values.push(assigned_department_id || department_id || null);
+      values.push(finalAssignedDeptId || null);
     }
     if (can_add_dept_members_transactions !== undefined) {
       updates.push(`can_add_dept_members_transactions = $${idx++}`);
@@ -1371,7 +1391,18 @@ const handleVehicleUpdate = async (req, res) => {
     const oldPlate = currentVeh.plate_number;
     const oldDept = currentVeh.department_id;
     const newPlate = plate_number ? String(plate_number).trim() : oldPlate;
-    const newDept = department_id !== undefined ? (department_id || null) : oldDept;
+
+    const targetDept = department_id !== undefined ? department_id : (req.body.department !== undefined ? req.body.department : undefined);
+    let resolvedDept = targetDept !== undefined ? (targetDept || null) : undefined;
+    if (resolvedDept) {
+      try {
+        const dCheck = await client.query('SELECT department_id FROM departments WHERE department_id = $1 OR LOWER(name) = LOWER($1)', [resolvedDept]);
+        if (dCheck.rows.length > 0) {
+          resolvedDept = dCheck.rows[0].department_id;
+        }
+      } catch (_) {}
+    }
+    const newDept = resolvedDept !== undefined ? resolvedDept : oldDept;
 
     const updates = [];
     const values = [];
@@ -1485,26 +1516,58 @@ app.post(['/api/vehicles', '/api/admin/vehicles', '/api/admin/vehicles/add'], au
       return res.status(400).json({ error: 'يرجى إدخال رقم العجلة أو اللوحة' });
     }
 
-    const newVehId = vehicle_id || id || finalPlate;
-    const insertRes = await pool.query(
-      `INSERT INTO vehicles (vehicle_id, plate_number, vehicle_type, department_id, current_km, is_active, is_deleted, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, FALSE, NOW())
-       ON CONFLICT (vehicle_id) DO UPDATE SET
-         plate_number = EXCLUDED.plate_number,
-         vehicle_type = EXCLUDED.vehicle_type,
-         department_id = EXCLUDED.department_id,
-         current_km = EXCLUDED.current_km,
-         is_active = EXCLUDED.is_active,
-         is_deleted = FALSE,
-         updated_at = NOW()
-       RETURNING *`,
-      [newVehId, finalPlate, vehicle_type || 'عجلة', department_id || null, parseInt(current_km, 10) || 0, is_active !== false && is_active !== 0]
+    const rawDept = department_id || req.body.department || null;
+    let resolvedDept = rawDept ? String(rawDept).trim() : null;
+    if (resolvedDept) {
+      try {
+        const dCheck = await pool.query('SELECT department_id FROM departments WHERE department_id = $1 OR LOWER(name) = LOWER($1)', [resolvedDept]);
+        if (dCheck.rows.length > 0) {
+          resolvedDept = dCheck.rows[0].department_id;
+        }
+      } catch (_) {}
+    }
+
+    const finalCurrentKm = parseInt(current_km, 10) || 0;
+    const finalActive = is_active !== false && is_active !== 0;
+
+    // فحص ما إذا كانت العجلة مسجلة مسبقاً برقم اللوحة أو المعرف لمنع أخطاء التكرار
+    const existingCheck = await pool.query(
+      'SELECT vehicle_id FROM vehicles WHERE LOWER(plate_number) = LOWER($1) OR vehicle_id = $2',
+      [finalPlate, vehicle_id || id || finalPlate]
     );
 
-    res.status(201).json({ success: true, message: 'تم حفظ العجلة بنجاح', data: insertRes.rows[0], vehicle: insertRes.rows[0] });
+    let vehicleRecord;
+    if (existingCheck.rows.length > 0) {
+      const existingId = existingCheck.rows[0].vehicle_id;
+      const updateRes = await pool.query(
+        `UPDATE vehicles SET
+           plate_number = $1,
+           vehicle_type = COALESCE($2, vehicle_type, 'عجلة'),
+           department_id = COALESCE($3, department_id),
+           current_km = GREATEST(COALESCE($4, 0), COALESCE(current_km, 0)),
+           is_active = $5,
+           is_deleted = FALSE,
+           updated_at = NOW()
+         WHERE vehicle_id = $6
+         RETURNING *`,
+        [finalPlate, vehicle_type || 'عجلة', resolvedDept, finalCurrentKm, finalActive, existingId]
+      );
+      vehicleRecord = updateRes.rows[0];
+    } else {
+      const newVehId = vehicle_id || id || ('VEH-' + crypto.randomBytes(3).toString('hex').toUpperCase());
+      const insertRes = await pool.query(
+        `INSERT INTO vehicles (vehicle_id, plate_number, vehicle_type, department_id, current_km, is_active, is_deleted, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, FALSE, NOW())
+         RETURNING *`,
+        [newVehId, finalPlate, vehicle_type || 'عجلة', resolvedDept, finalCurrentKm, finalActive]
+      );
+      vehicleRecord = insertRes.rows[0];
+    }
+
+    res.status(201).json({ success: true, message: 'تم حفظ العجلة بنجاح', data: vehicleRecord, vehicle: vehicleRecord });
   } catch (err) {
     console.error('Create Vehicle Error:', err);
-    res.status(500).json({ error: 'حدث خطأ أثناء حفظ العجلة على السيرفر' });
+    res.status(500).json({ error: 'حدث خطأ أثناء حفظ العجلة على السيرفر: ' + (err.message || err) });
   }
 });
 
