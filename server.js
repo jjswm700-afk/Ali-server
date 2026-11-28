@@ -1335,12 +1335,15 @@ app.get(['/api/vehicles', '/api/admin/vehicles'], authenticateToken, async (req,
     `;
     const params = [];
 
-    // عزل العجلات حسب القسم:
+    // عزل العجلات حسب الصلاحيات (المستخدم الميداني يرى فقط عجلات معاملاته):
     if (actorRole === 'USER') {
-      // المستخدم يرى العجلات النشطة التابعة لقسمه فقط
-      const dept = actor.assigned_department_id || actor.department_id;
-      params.push(dept);
-      query += ` AND v.is_active = TRUE AND v.department_id = $${params.length}`;
+      const actorId = actor.id || actor.user_id;
+      params.push(actorId);
+      query += ` AND v.is_active = TRUE AND (
+        v.vehicle_id IN (SELECT DISTINCT wheel_id FROM transactions WHERE (user_id = $${params.length} OR created_by = $${params.length}) AND is_deleted = FALSE)
+        OR v.plate_number IN (SELECT DISTINCT wheel_id FROM transactions WHERE (user_id = $${params.length} OR created_by = $${params.length}) AND is_deleted = FALSE)
+        OR v.plate_number IN (SELECT jsonb_array_elements_text(vehicle_numbers) FROM transactions WHERE (user_id = $${params.length} OR created_by = $${params.length}) AND is_deleted = FALSE AND vehicle_numbers IS NOT NULL)
+      )`;
     } else if (actorRole === 'DEPARTMENT_HEAD') {
       // مسؤول القسم يرى عجلات قسمه
       const dept = actor.assigned_department_id || actor.department_id;
@@ -1506,9 +1509,9 @@ app.post(['/api/admin/vehicles/update', '/api/vehicles/update', '/api/admin/vehi
 app.post(['/api/vehicles', '/api/admin/vehicles', '/api/admin/vehicles/add'], authenticateToken, async (req, res) => {
   try {
     const actor = req.user;
-    if (!isManagementOrAdmin(actor.role)) {
-      return res.status(403).json({ error: 'صلاحية إضافة العجلات محصورة بالإدارة ومدير النظام' });
-    }
+    const actorRole = (actor.role || '').toUpperCase();
+    const isManager = isManagementOrAdmin(actorRole);
+    let userDept = actor.assigned_department_id || actor.department_id;
 
     const { vehicle_id, id, plate_number, plate, vehicle_type, department_id, current_km, is_active } = req.body;
     const finalPlate = String(plate_number || plate || vehicle_id || id || '').trim();
@@ -1516,7 +1519,7 @@ app.post(['/api/vehicles', '/api/admin/vehicles', '/api/admin/vehicles/add'], au
       return res.status(400).json({ error: 'يرجى إدخال رقم العجلة أو اللوحة' });
     }
 
-    const rawDept = department_id || req.body.department || null;
+    let rawDept = isManager ? (department_id || req.body.department || userDept || null) : (userDept || department_id || null);
     let resolvedDept = rawDept ? String(rawDept).trim() : null;
     if (resolvedDept) {
       try {
@@ -2350,9 +2353,12 @@ app.get('/api/sync', authenticateToken, async (req, res) => {
     let vehQuery = 'SELECT * FROM vehicles WHERE is_deleted = FALSE';
     const vehParams = [];
     if (actorRole === 'USER') {
-      const dept = actor.assigned_department_id || actor.department_id;
-      vehParams.push(dept);
-      vehQuery += ` AND is_active = TRUE AND department_id = $${vehParams.length}`;
+      vehParams.push(actorId);
+      vehQuery += ` AND is_active = TRUE AND (
+        vehicle_id IN (SELECT DISTINCT wheel_id FROM transactions WHERE (user_id = $${vehParams.length} OR created_by = $${vehParams.length}) AND is_deleted = FALSE)
+        OR plate_number IN (SELECT DISTINCT wheel_id FROM transactions WHERE (user_id = $${vehParams.length} OR created_by = $${vehParams.length}) AND is_deleted = FALSE)
+        OR plate_number IN (SELECT jsonb_array_elements_text(vehicle_numbers) FROM transactions WHERE (user_id = $${vehParams.length} OR created_by = $${vehParams.length}) AND is_deleted = FALSE AND vehicle_numbers IS NOT NULL)
+      )`;
     } else if (actorRole === 'DEPARTMENT_HEAD') {
       const dept = actor.assigned_department_id || actor.department_id;
       vehParams.push(dept);
