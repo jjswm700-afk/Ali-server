@@ -1375,10 +1375,32 @@ app.get(['/api/vehicles', '/api/admin/vehicles'], authenticateToken, async (req,
         OR v.plate_number IN (SELECT jsonb_array_elements_text(vehicle_numbers) FROM transactions WHERE (user_id = $${params.length} OR created_by = $${params.length}) AND is_deleted = FALSE AND vehicle_numbers IS NOT NULL)
       )`;
     } else if (actorRole === 'DEPARTMENT_HEAD') {
-      // مسؤول القسم يرى عجلات قسمه
-      const dept = actor.assigned_department_id || actor.department_id;
-      params.push(dept);
-      query += ` AND v.department_id = $${params.length}`;
+      // مسؤول القسم يرى عجلات قسمه فقط (Strict Department Isolation)
+      let deptId = actor.assigned_department_id || actor.department_id;
+      let deptName = actor.department_name || actor.department;
+      if (!deptId || !deptName) {
+        try {
+          const uRes = await pool.query(
+            `SELECT u.department_id, u.assigned_department_id, d.name 
+             FROM users u 
+             LEFT JOIN departments d ON u.department_id = d.department_id 
+             WHERE u.user_id = $1`, 
+            [actor.id || actor.user_id]
+          );
+          if (uRes.rows.length > 0) {
+            deptId = deptId || uRes.rows[0].assigned_department_id || uRes.rows[0].department_id;
+            deptName = deptName || uRes.rows[0].name;
+          }
+        } catch (_) {}
+      }
+      params.push(deptId || '');
+      params.push(deptName || '');
+      query += ` AND (
+        v.department_id = $${params.length - 1} 
+        OR v.department_id = $${params.length} 
+        OR LOWER(COALESCE(d.name, '')) = LOWER($${params.length}) 
+        OR LOWER(COALESCE(d.department_id, '')) = LOWER($${params.length - 1})
+      )`;
     }
     // الأدمن والمدقق يريان كافة عجلات الأسطول
 
@@ -1658,9 +1680,31 @@ app.get(['/api/reports/vehicles-summary', '/api/vehicles/fleet-summary'], authen
 
     // عزل تقارير الأسطول حسب القسم للمستخدم الميداني ومسؤول القسم (Strict Fleet Isolation - Axis 2)
     if (actorRole === 'USER' || actorRole === 'DEPARTMENT_HEAD') {
-      const dept = actor.assigned_department_id || actor.department_id;
-      params.push(dept);
-      deptFilter += ` AND v.department_id = $${params.length}`;
+      let deptId = actor.assigned_department_id || actor.department_id;
+      let deptName = actor.department_name || actor.department;
+      if (!deptId || !deptName) {
+        try {
+          const uRes = await pool.query(
+            `SELECT u.department_id, u.assigned_department_id, d.name 
+             FROM users u 
+             LEFT JOIN departments d ON u.department_id = d.department_id 
+             WHERE u.user_id = $1`, 
+            [actor.id || actor.user_id]
+          );
+          if (uRes.rows.length > 0) {
+            deptId = deptId || uRes.rows[0].assigned_department_id || uRes.rows[0].department_id;
+            deptName = deptName || uRes.rows[0].name;
+          }
+        } catch (_) {}
+      }
+      params.push(deptId || '');
+      params.push(deptName || '');
+      deptFilter += ` AND (
+        v.department_id = $${params.length - 1} 
+        OR v.department_id = $${params.length} 
+        OR LOWER(COALESCE(d.name, '')) = LOWER($${params.length}) 
+        OR LOWER(COALESCE(d.department_id, '')) = LOWER($${params.length - 1})
+      )`;
     }
 
     const query = `
