@@ -296,15 +296,21 @@ async function checkAndTriggerOverdueAlerts(wheelId, currentMileage, submitterUs
       ];
     }
 
-    // العثور على مسؤولي القسم لهذا القسم (DEPARTMENT_HEAD)
+    // العثور على مسؤولي القسم التابع له رقم العجلة حصراً (Strict Department Head Isolation)
     let deptHeadIds = [];
     try {
+      let vDept = departmentId;
+      const vRes = await pool.query('SELECT department_id, department_name FROM vehicles WHERE plate_number = $1 OR vehicle_id = $1', [wheelId]);
+      if (vRes.rows.length > 0) {
+        vDept = vRes.rows[0].department_id || vRes.rows[0].department_name || vDept;
+      }
       const deptHeadRes = await pool.query(
-        `SELECT user_id FROM users 
-         WHERE (department_id = $1 OR assigned_department_id = $1)
-           AND (UPPER(role) = 'DEPARTMENT_HEAD' OR is_department_manager = TRUE)
-           AND is_active = TRUE AND (is_deleted = FALSE OR is_deleted IS NULL)`,
-        [departmentId]
+        `SELECT u.user_id FROM users u
+         LEFT JOIN departments d ON (u.department_id = d.department_id OR LOWER(u.department_id) = LOWER(d.name))
+         WHERE (u.department_id = $1 OR u.assigned_department_id = $1 OR LOWER(d.name) = LOWER($1) OR d.department_id = $1)
+           AND (UPPER(u.role) = 'DEPARTMENT_HEAD' OR u.is_department_manager = TRUE)
+           AND u.is_active = TRUE AND (u.is_deleted = FALSE OR u.is_deleted IS NULL)`,
+        [vDept]
       );
       deptHeadIds = deptHeadRes.rows.map(r => r.user_id);
     } catch (e) {}
@@ -687,6 +693,29 @@ app.post('/api/transactions', authenticateToken, async (req, res) => {
       );
     }
 
+    // إرسال إشعار فوري لمسؤول قسم الموظف (DEPARTMENT_HEAD) لمتابعة طلبات موظفيه
+    try {
+      const deptHeads = await pool.query(
+        `SELECT u.user_id FROM users u
+         LEFT JOIN departments d ON (u.department_id = d.department_id OR LOWER(u.department_id) = LOWER(d.name))
+         WHERE (u.department_id = $1 OR u.assigned_department_id = $1 OR LOWER(d.name) = LOWER($1) OR d.department_id = $1)
+           AND UPPER(u.role) = 'DEPARTMENT_HEAD' 
+           AND u.is_active = TRUE AND (u.is_deleted = FALSE OR u.is_deleted IS NULL)`,
+        [userDept]
+      );
+      for (const dh of deptHeads.rows) {
+        if (dh.user_id !== actorId) {
+          await sendNotification(
+            dh.user_id,
+            txId,
+            'طلب صيانة جديد من موظفي القسم',
+            'موافقة ومتابعة',
+            `قام الموظف (${user.full_name}) برفع طلب صيانة جديد للعجلة [${primaryWheel}].`
+          );
+        }
+      }
+    } catch (_) {}
+
     await logAudit('CREATE_TRANSACTION', 'transactions', txId, actorId, user.full_name, {
       wheel_id: primaryWheel,
       department_id: userDept
@@ -743,10 +772,37 @@ app.get('/api/transactions', authenticateToken, async (req, res) => {
       params.push(actorId);
       query += ` AND (t.user_id = $${params.length} OR t.created_by = $${params.length})`;
     } else if (actorRole === 'DEPARTMENT_HEAD') {
-      // مسؤول القسم يرى كافة معاملات قسمه فقط
-      const dept = actor.assigned_department_id || actor.department_id;
-      params.push(dept);
-      query += ` AND t.department_id = $${params.length}`;
+      // مسؤول القسم يرى فقط آخر النشاطات والمعاملات الخاصة بعجلات قسمه المسند إليه
+      let deptId = actor.assigned_department_id || actor.department_id;
+      let deptName = actor.department_name || actor.department;
+      if (!deptId || !deptName) {
+        try {
+          const uRes = await pool.query(
+            `SELECT u.department_id, u.assigned_department_id, d.name 
+             FROM users u 
+             LEFT JOIN departments d ON u.department_id = d.department_id 
+             WHERE u.user_id = $1`, 
+            [actor.id || actor.user_id]
+          );
+          if (uRes.rows.length > 0) {
+            deptId = deptId || uRes.rows[0].assigned_department_id || uRes.rows[0].department_id;
+            deptName = deptName || uRes.rows[0].name;
+          }
+        } catch (_) {}
+      }
+      params.push(deptId || '');
+      params.push(deptName || '');
+      query += ` AND (
+        t.department_id = $${params.length - 1} 
+        OR t.department_id = $${params.length}
+        OR LOWER(COALESCE(d.name, '')) = LOWER($${params.length})
+        OR LOWER(COALESCE(d.department_id, '')) = LOWER($${params.length - 1})
+        OR t.wheel_id IN (
+          SELECT plate_number FROM vehicles 
+          WHERE (department_id = $${params.length - 1} OR department_id = $${params.length} OR LOWER(department_name) = LOWER($${params.length})) 
+            AND is_deleted = FALSE
+        )
+      )`;
     }
     // المدقق والأدمن يريان جميع المعاملات في مراحل التدقيق والاعتماد
 
@@ -931,6 +987,29 @@ app.post(['/api/admin/transactions/:id/review', '/api/management/transactions/:i
         `تم اعتماد معاملة العجلة [${tx.wheel_id}] نهائياً من قبل الإدارة بمبلغ (${costVal.toLocaleString()} د.ع).`
       );
 
+      // إشعار لمسؤول القسم التابع له العجلة
+      try {
+        const dHeads = await pool.query(
+          `SELECT u.user_id FROM users u
+           LEFT JOIN departments d ON (u.department_id = d.department_id OR LOWER(u.department_id) = LOWER(d.name))
+           WHERE (u.department_id = $1 OR u.assigned_department_id = $1 OR LOWER(d.name) = LOWER($1) OR d.department_id = $1)
+             AND UPPER(u.role) = 'DEPARTMENT_HEAD' 
+             AND u.is_active = TRUE AND (u.is_deleted = FALSE OR u.is_deleted IS NULL)`,
+          [tx.department_id]
+        );
+        for (const dh of dHeads.rows) {
+          if (dh.user_id !== tx.user_id) {
+            await sendNotification(
+              dh.user_id,
+              txId,
+              'اعتماد معاملة صيانة للقسم 🏁',
+              'اعتماد نهائي',
+              `تم اعتماد معاملة العجلة [${tx.wheel_id}] التابعة لقسمكم نهائياً بمبلغ (${costVal.toLocaleString()} د.ع).`
+            );
+          }
+        }
+      } catch (_) {}
+
       await logAudit('ADMIN_APPROVE', 'transactions', txId, actor.id || actor.user_id, actor.full_name, { cost: costVal, note: finalNote });
       return res.json({ success: true, message: 'تم الاعتماد المالي والإداري للمعاملة وإغلاقها بنجاح', transaction: updRes.rows[0] });
 
@@ -961,6 +1040,29 @@ app.post(['/api/admin/transactions/:id/review', '/api/management/transactions/:i
         'رفض إداري',
         `تم رفض معاملة العجلة [${tx.wheel_id}] من قبل الإدارة. سبب الرفض: "${finalNote}".`
       );
+
+      // إشعار لمسؤول القسم التابع له العجلة
+      try {
+        const dHeads = await pool.query(
+          `SELECT u.user_id FROM users u
+           LEFT JOIN departments d ON (u.department_id = d.department_id OR LOWER(u.department_id) = LOWER(d.name))
+           WHERE (u.department_id = $1 OR u.assigned_department_id = $1 OR LOWER(d.name) = LOWER($1) OR d.department_id = $1)
+             AND UPPER(u.role) = 'DEPARTMENT_HEAD' 
+             AND u.is_active = TRUE AND (u.is_deleted = FALSE OR u.is_deleted IS NULL)`,
+          [tx.department_id]
+        );
+        for (const dh of dHeads.rows) {
+          if (dh.user_id !== tx.user_id) {
+            await sendNotification(
+              dh.user_id,
+              txId,
+              'رفض معاملة صيانة للقسم ❌',
+              'رفض إداري',
+              `تم رفض معاملة العجلة [${tx.wheel_id}] التابعة لقسمكم من قبل الإدارة. سبب الرفض: "${finalNote}".`
+            );
+          }
+        }
+      } catch (_) {}
 
       await logAudit('ADMIN_REJECT', 'transactions', txId, actor.id || actor.user_id, actor.full_name, { note: finalNote });
       return res.json({ success: true, message: 'تم رفض المعاملة وإشعار المستخدم بالسبب', transaction: updRes.rows[0] });
@@ -2061,30 +2163,90 @@ app.post('/api/notifications', authenticateToken, async (req, res) => {
   }
 });
 
-// استعلام قائمة الإشعارات
+// استعلام قائمة الإشعارات مع تطبيق العزل الصارم حسب القسم والدور الوظيفي
 app.get('/api/notifications', authenticateToken, async (req, res) => {
   try {
     const actor = req.user;
     const actorRole = (actor.role || '').toUpperCase();
     const userId = actor.id || actor.user_id;
-    const deptId = actor.assigned_department_id || actor.department_id;
+    let deptId = actor.assigned_department_id || actor.department_id;
+    let deptName = actor.department_name || actor.department;
 
-    let query = `
-      SELECT * FROM notifications
-      WHERE 
-        target_type = 'TARGET_ALL'
-        OR (target_type = 'TARGET_DEPARTMENT' AND target_id = $1)
-        OR (target_type = 'TARGET_USER' AND target_id = $2)
-        OR user_id = $2
-        OR user_id = 'ALL'
-    `;
-    const params = [deptId, userId];
+    if (!deptId || !deptName) {
+      try {
+        const uRes = await pool.query(
+          `SELECT u.department_id, u.assigned_department_id, d.name 
+           FROM users u 
+           LEFT JOIN departments d ON u.department_id = d.department_id 
+           WHERE u.user_id = $1`, 
+          [userId]
+        );
+        if (uRes.rows.length > 0) {
+          deptId = deptId || uRes.rows[0].assigned_department_id || uRes.rows[0].department_id;
+          deptName = deptName || uRes.rows[0].name;
+        }
+      } catch (_) {}
+    }
+
+    let query = '';
+    const params = [];
 
     if (isManagementOrAdmin(actorRole)) {
-      query = `SELECT * FROM notifications ORDER BY created_at DESC LIMIT 100`;
-      params.length = 0;
+      // المدير العام والإدارة: رؤية كافة الإشعارات بما فيها الاعتماد المالي وتنبيهات الاستحقاق
+      query = `SELECT * FROM notifications ORDER BY created_at DESC LIMIT 150`;
+    } else if (actorRole === 'DEPARTMENT_HEAD') {
+      // مسؤول القسم:
+      // 1. إشعارات موجهة له شخصياً أو لقسمه
+      // 2. حجب إشعارات الاعتماد المالي تماماً
+      // 3. حصر إشعارات استحقاق الصيانة بعجلات قسمه فقط
+      params.push(userId, deptId || '', deptName || '');
+      query = `
+        SELECT n.* FROM notifications n
+        WHERE (
+          n.user_id = $1 
+          OR (n.target_type = 'TARGET_USER' AND n.target_id = $1)
+          OR (n.target_type = 'TARGET_DEPARTMENT' AND (n.target_id = $2 OR n.target_id = $3))
+        )
+        AND n.title NOT ILIKE '%الاعتماد المالي%'
+        AND n.purpose NOT ILIKE '%اعتماد الإدارة%'
+        AND (
+          n.title NOT ILIKE '%استحقاق صيانة%'
+          OR EXISTS (
+            SELECT 1 FROM vehicles v 
+            WHERE (v.department_id = $2 OR v.department_id = $3 OR LOWER(v.department_name) = LOWER($3))
+              AND (n.title ILIKE '%' || v.plate_number || '%' OR n.message ILIKE '%' || v.plate_number || '%')
+              AND v.is_deleted = FALSE
+          )
+        )
+        ORDER BY n.created_at DESC LIMIT 150
+      `;
+    } else if (actorRole === 'AUDITOR') {
+      // المدقق: إشعارات الوصولات بانتظار التدقيق والإشعارات الموجهة له
+      params.push(userId);
+      query = `
+        SELECT * FROM notifications 
+        WHERE (
+          user_id = $1 
+          OR (target_type = 'TARGET_USER' AND target_id = $1)
+          OR title ILIKE '%تدقيق%'
+          OR purpose ILIKE '%تدقيق%'
+        )
+        AND title NOT ILIKE '%الاعتماد المالي%'
+        ORDER BY created_at DESC LIMIT 150
+      `;
     } else {
-      query += ` OR sender_id = $2 ORDER BY created_at DESC LIMIT 100`;
+      // الموظف الميداني (USER): إشعاراته الموجهة له فقط مع حجب الاعتماد المالي
+      params.push(userId);
+      query = `
+        SELECT * FROM notifications 
+        WHERE (
+          user_id = $1 
+          OR (target_type = 'TARGET_USER' AND target_id = $1)
+        )
+        AND title NOT ILIKE '%الاعتماد المالي%'
+        AND purpose NOT ILIKE '%اعتماد الإدارة%'
+        ORDER BY created_at DESC LIMIT 150
+      `;
     }
 
     const result = await pool.query(query, params);
