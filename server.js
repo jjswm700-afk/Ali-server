@@ -101,6 +101,17 @@ async function ensureTables() {
   } catch (e) { console.warn('Categories Init:', e.message); }
 
   try {
+    // التأكد من بنية جدول العجلات وإضافة الأعمدة الناقصة تلقائياً
+    await pool.query(`
+      ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS vehicle_type TEXT DEFAULT 'عجلة';
+      ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS current_km INT DEFAULT 0;
+      ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE;
+      ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;
+      ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS department_id TEXT;
+    `);
+  } catch (e) { console.warn('Vehicles Table Migration:', e.message); }
+
+  try {
     // التأكد من تفعيل الأقسام الأساسية
     await pool.query(`
       UPDATE departments SET is_deleted = FALSE WHERE department_id IN ('DEPT-001', 'DEPT-002', 'DEPT-000');
@@ -1542,29 +1553,57 @@ app.post(['/api/vehicles', '/api/admin/vehicles', '/api/admin/vehicles/add'], au
     let vehicleRecord;
     if (existingCheck.rows.length > 0) {
       const existingId = existingCheck.rows[0].vehicle_id;
-      const updateRes = await pool.query(
-        `UPDATE vehicles SET
-           plate_number = $1,
-           vehicle_type = COALESCE($2, vehicle_type, 'عجلة'),
-           department_id = COALESCE($3, department_id),
-           current_km = GREATEST(COALESCE($4, 0), COALESCE(current_km, 0)),
-           is_active = $5,
-           is_deleted = FALSE,
-           updated_at = NOW()
-         WHERE vehicle_id = $6
-         RETURNING *`,
-        [finalPlate, vehicle_type || 'عجلة', resolvedDept, finalCurrentKm, finalActive, existingId]
-      );
-      vehicleRecord = updateRes.rows[0];
+      try {
+        const updateRes = await pool.query(
+          `UPDATE vehicles SET
+             plate_number = $1,
+             vehicle_type = COALESCE($2, 'عجلة'),
+             department_id = COALESCE($3, department_id),
+             current_km = GREATEST(COALESCE($4, 0), COALESCE(current_km, 0)),
+             is_active = $5,
+             is_deleted = FALSE,
+             updated_at = NOW()
+           WHERE vehicle_id = $6
+           RETURNING *`,
+          [finalPlate, vehicle_type || 'عجلة', resolvedDept, finalCurrentKm, finalActive, existingId]
+        );
+        vehicleRecord = updateRes.rows[0];
+      } catch (colErr) {
+        // بديل فوري في حال عدم وجود عمود vehicle_type
+        const updateRes = await pool.query(
+          `UPDATE vehicles SET
+             plate_number = $1,
+             department_id = COALESCE($2, department_id),
+             current_km = GREATEST(COALESCE($3, 0), COALESCE(current_km, 0)),
+             is_active = $4,
+             is_deleted = FALSE,
+             updated_at = NOW()
+           WHERE vehicle_id = $5
+           RETURNING *`,
+          [finalPlate, resolvedDept, finalCurrentKm, finalActive, existingId]
+        );
+        vehicleRecord = updateRes.rows[0];
+      }
     } else {
       const newVehId = vehicle_id || id || ('VEH-' + crypto.randomBytes(3).toString('hex').toUpperCase());
-      const insertRes = await pool.query(
-        `INSERT INTO vehicles (vehicle_id, plate_number, vehicle_type, department_id, current_km, is_active, is_deleted, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, FALSE, NOW())
-         RETURNING *`,
-        [newVehId, finalPlate, vehicle_type || 'عجلة', resolvedDept, finalCurrentKm, finalActive]
-      );
-      vehicleRecord = insertRes.rows[0];
+      try {
+        const insertRes = await pool.query(
+          `INSERT INTO vehicles (vehicle_id, plate_number, vehicle_type, department_id, current_km, is_active, is_deleted, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, FALSE, NOW())
+           RETURNING *`,
+          [newVehId, finalPlate, vehicle_type || 'عجلة', resolvedDept, finalCurrentKm, finalActive]
+        );
+        vehicleRecord = insertRes.rows[0];
+      } catch (colErr) {
+        // بديل فوري في حال عدم وجود عمود vehicle_type
+        const insertRes = await pool.query(
+          `INSERT INTO vehicles (vehicle_id, plate_number, department_id, current_km, is_active, is_deleted, created_at)
+           VALUES ($1, $2, $3, $4, $5, FALSE, NOW())
+           RETURNING *`,
+          [newVehId, finalPlate, resolvedDept, finalCurrentKm, finalActive]
+        );
+        vehicleRecord = insertRes.rows[0];
+      }
     }
 
     res.status(201).json({ success: true, message: 'تم حفظ العجلة بنجاح', data: vehicleRecord, vehicle: vehicleRecord });
