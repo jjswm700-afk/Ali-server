@@ -24,6 +24,12 @@ const bodyLimit = process.env.BODY_LIMIT || '50mb';
 app.use(express.json({ limit: bodyLimit }));
 app.use(express.urlencoded({ extended: true, limit: bodyLimit }));
 
+// 1. إصلاح وتأكيد ترميز النصوص العربية (UTF-8) لجميع استجابات Express
+app.use((req, res, next) => {
+  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+  next();
+});
+
 const JWT_SECRET = process.env.JWT_SECRET || 'wheel_default_secret_jwt_key_2026';
 const JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || '30d';
 
@@ -32,6 +38,11 @@ const isLocalhost = !process.env.DATABASE_URL || (process.env.DATABASE_URL.inclu
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: !isLocalhost ? { rejectUnauthorized: false } : false
+});
+
+// ضمان ترميز UTF-8 على مستوى جلسات عميل PostgreSQL
+pool.on('connect', (client) => {
+  client.query("SET client_encoding TO 'UTF8';").catch(() => {});
 });
 
 // دالة التحقق من صلاحيات الإدارة أو مدير النظام (ADMIN & MANAGEMENT)
@@ -108,6 +119,7 @@ async function ensureTables() {
       ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS is_deleted BOOLEAN DEFAULT FALSE;
       ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS is_active BOOLEAN DEFAULT TRUE;
       ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS department_id TEXT;
+      ALTER TABLE vehicles ADD COLUMN IF NOT EXISTS department_name TEXT;
     `);
   } catch (e) { console.warn('Vehicles Table Migration:', e.message); }
 
@@ -1344,9 +1356,11 @@ app.get(['/api/vehicles', '/api/admin/vehicles'], authenticateToken, async (req,
     const actorRole = (actor.role || '').toUpperCase();
     
     let query = `
-      SELECT v.*, d.name as department_name 
+      SELECT v.*, 
+             COALESCE(d.name, v.department_name, v.department_id) as department_name,
+             COALESCE(d.name, v.department_name, v.department_id) as department
       FROM vehicles v
-      LEFT JOIN departments d ON v.department_id = d.department_id
+      LEFT JOIN departments d ON (v.department_id = d.department_id OR LOWER(v.department_id) = LOWER(d.name))
       WHERE v.is_deleted = FALSE
     `;
     const params = [];
@@ -1440,8 +1454,13 @@ const handleVehicleUpdate = async (req, res) => {
       values.push(newDept);
     }
     if (current_km !== undefined) {
+      const parsedKm = parseInt(current_km, 10);
+      if (isNaN(parsedKm) || parsedKm < 0 || parsedKm > 10000000) {
+        client.release();
+        return res.status(400).json({ error: 'قراءة العداد يجب أن تكون رقماً موجباً لا يتجاوز 10,000,000 كم' });
+      }
       updates.push(`current_km = $${idx++}`);
-      values.push(parseInt(current_km, 10) || 0);
+      values.push(parsedKm);
     }
     if (is_active !== undefined) {
       updates.push(`is_active = $${idx++}`);
@@ -1549,7 +1568,11 @@ app.post(['/api/vehicles', '/api/admin/vehicles', '/api/admin/vehicles/add'], au
       } catch (_) {}
     }
 
-    const finalCurrentKm = parseInt(current_km, 10) || 0;
+    const parsedKm = current_km !== undefined ? parseInt(current_km, 10) : 0;
+    if (isNaN(parsedKm) || parsedKm < 0 || parsedKm > 10000000) {
+      return res.status(400).json({ error: 'قراءة العداد يجب أن تكون رقماً موجباً لا يتجاوز 10,000,000 كم' });
+    }
+    const finalCurrentKm = parsedKm;
     const finalActive = is_active !== false && is_active !== 0;
 
     // فحص ما إذا كانت العجلة مسجلة مسبقاً برقم اللوحة أو المعرف لمنع أخطاء التكرار
