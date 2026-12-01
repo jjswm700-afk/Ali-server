@@ -1,4 +1,4 @@
-require('dotenv').config();
+﻿require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const jwt = require('jsonwebtoken');
@@ -2313,6 +2313,115 @@ app.post('/api/notifications/read-all', authenticateToken, async (req, res) => {
   }
 });
 
+
+
+// ==============================================================================
+// 11b. حذف الإشعارات (Admin Only) + FCM Token Registration
+// ==============================================================================
+
+// حذف إشعار واحد - للأدمن فقط
+app.delete('/api/notifications/:id', authenticateToken, async (req, res) => {
+  try {
+    const actorRole = (req.user.role || '').toUpperCase();
+    if (actorRole !== 'ADMIN' && actorRole !== 'MANAGEMENT') {
+      return res.status(403).json({ error: 'حذف الإشعارات مقتصر على المدير العام فقط' });
+    }
+    const notifId = req.params.id;
+    const result = await pool.query(
+      DELETE FROM notifications WHERE notification_id =  OR id::text =  RETURNING notification_id,
+      [notifId]
+    );
+    if (result.rowCount === 0) {
+      return res.status(404).json({ error: 'الإشعار غير موجود' });
+    }
+    res.json({ success: true, message: 'تم حذف الإشعار بنجاح' });
+  } catch (err) {
+    console.error('Delete Notification Error:', err);
+    res.status(500).json({ error: 'فشل حذف الإشعار', details: err.message });
+  }
+});
+
+// حذف جميع الإشعارات - للأدمن فقط
+app.delete('/api/notifications', authenticateToken, async (req, res) => {
+  try {
+    const actorRole = (req.user.role || '').toUpperCase();
+    if (actorRole !== 'ADMIN' && actorRole !== 'MANAGEMENT') {
+      return res.status(403).json({ error: 'حذف الإشعارات مقتصر على المدير العام فقط' });
+    }
+    await pool.query(DELETE FROM notifications);
+    res.json({ success: true, message: 'تم حذف جميع الإشعارات بنجاح' });
+  } catch (err) {
+    console.error('Delete All Notifications Error:', err);
+    res.status(500).json({ error: 'فشل حذف الإشعارات', details: err.message });
+  }
+});
+
+// تسجيل/تحديث FCM Token للمستخدم
+app.post('/api/users/:id/fcm-token', authenticateToken, async (req, res) => {
+  try {
+    const userId = req.params.id;
+    const { fcm_token } = req.body;
+    if (!fcm_token) {
+      return res.status(400).json({ error: 'fcm_token مطلوب' });
+    }
+    // إضافة عمود fcm_token إن لم يكن موجوداً
+    await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_token TEXT`).catch(() => {});
+    await pool.query(
+      `UPDATE users SET fcm_token = $1 WHERE user_id = $2`,
+      [fcm_token, userId]
+    );
+    res.json({ success: true, message: 'تم تحديث رمز الجهاز بنجاح' });
+  } catch (err) {
+    console.error('FCM Token Update Error:', err);
+    res.status(500).json({ error: 'فشل تحديث رمز الجهاز' });
+  }
+});
+
+// إرسال إشعار FCM Push عبر firebase-admin (يتطلب FIREBASE_SERVICE_ACCOUNT)
+async function sendFcmPushToUsers(targetUserIds, { title, body, data = {} }) {
+  try {
+    if (!process.env.FIREBASE_SERVICE_ACCOUNT) return;
+    // Lazy-init firebase-admin
+    if (!global._fbAdminInitialized) {
+      const admin = require('firebase-admin');
+      const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+      admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+      global._fbAdmin = admin;
+      global._fbAdminInitialized = true;
+    }
+    const admin = global._fbAdmin;
+
+    // جلب FCM tokens للمستخدمين المستهدفين
+    if (!targetUserIds || targetUserIds.length === 0) return;
+    const tokenRes = await pool.query(
+      SELECT fcm_token FROM users WHERE user_id = ANY(::text[]) AND fcm_token IS NOT NULL AND fcm_token != '',
+      [targetUserIds]
+    );
+    const tokens = tokenRes.rows.map(r => r.fcm_token).filter(Boolean);
+    if (tokens.length === 0) return;
+
+    const message = {
+      tokens,
+      notification: { title, body },
+      data: { ...data, click_action: 'FLUTTER_NOTIFICATION_CLICK' },
+      android: {
+        priority: 'high',
+        notification: {
+          channelId: 'wheel_fleet_channel_urgent_alert',
+          priority: 'max',
+          visibility: 'public',
+          sound: 'urgent_alert',
+        }
+      }
+    };
+    await admin.messaging().sendEachForMulticast(message);
+  } catch (err) {
+    console.warn('FCM Push Error (non-critical):', err.message);
+  }
+}
+
+// تصدير الدالة للاستخدام عند إنشاء المعاملات والإشعارات
+module.exports = { sendFcmPushToUsers };
 // ==============================================================================
 // 12. الحذف المنطقي وسلة المحذوفات (Soft Delete Pipeline)
 // ==============================================================================
