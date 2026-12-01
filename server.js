@@ -1,4 +1,4 @@
-﻿require('dotenv').config();
+require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const jwt = require('jsonwebtoken');
@@ -26,6 +26,7 @@ app.use(express.urlencoded({ extended: true, limit: bodyLimit }));
 
 // 1. إصلاح وتأكيد ترميز النصوص العربية (UTF-8) لجميع استجابات Express
 app.use((req, res, next) => {
+  res.charset = 'utf-8';
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   next();
 });
@@ -78,6 +79,16 @@ async function ensureTables() {
       ALTER TABLE notifications ADD COLUMN IF NOT EXISTS sender_name TEXT;
       ALTER TABLE notifications ADD COLUMN IF NOT EXISTS read_by JSONB DEFAULT '[]'::jsonb;
       CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id, is_read);
+
+      CREATE TABLE IF NOT EXISTS notification_reads (
+        id SERIAL PRIMARY KEY,
+        notification_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        read_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        UNIQUE (notification_id, user_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_notification_reads_notif ON notification_reads(notification_id);
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_token TEXT;
     `);
   } catch (e) { console.warn('Notifications Table Init:', e.message); }
 
@@ -223,7 +234,70 @@ async function logAudit(action, entityType, entityId, actorId, actorName, detail
   }
 }
 
-// دالة إرسال إشعار لمستخدم أو فئة مستهدفة (v6.0)
+// إرسال إشعار FCM Push عبر firebase-admin (يتطلب FIREBASE_SERVICE_ACCOUNT)
+async function sendFcmPushToUsers(targetUserIds, { title, body, data = {} }) {
+  try {
+    if (!process.env.FIREBASE_SERVICE_ACCOUNT) return { sent: 0, reason: 'FIREBASE_SERVICE_ACCOUNT_NOT_SET' };
+    if (!global._fbAdminInitialized) {
+      const admin = require('firebase-admin');
+      const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
+      admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
+      global._fbAdmin = admin;
+      global._fbAdminInitialized = true;
+    }
+    const admin = global._fbAdmin;
+
+    const cleanIds = (targetUserIds || []).map(x => String(x || '').trim()).filter(Boolean);
+    if (cleanIds.length === 0) return { sent: 0, reason: 'NO_TARGET_USERS' };
+
+    const tokenRes = await pool.query(
+      `SELECT fcm_token FROM users WHERE user_id = ANY($1::text[]) AND fcm_token IS NOT NULL AND fcm_token != ''`,
+      [cleanIds]
+    );
+    const tokens = [...new Set(tokenRes.rows.map(r => r.fcm_token).filter(Boolean))];
+    if (tokens.length === 0) return { sent: 0, reason: 'NO_FCM_TOKENS' };
+
+    const stringData = {
+      ...Object.fromEntries(Object.entries(data || {}).map(([k, v]) => [k, String(v ?? '')])),
+      title: String(title || ''),
+      message: String(body || ''),
+      click_action: 'FLUTTER_NOTIFICATION_CLICK',
+    };
+
+    const message = {
+      tokens,
+      notification: { title: String(title || ''), body: String(body || '') },
+      data: stringData,
+      android: {
+        priority: 'high',
+        notification: {
+          channelId: 'maintenance_alerts_v2',
+          priority: 'max',
+          visibility: 'public',
+          sound: 'default',
+          defaultSound: true,
+          defaultVibrateTimings: true,
+          notificationCount: data && data.badgeCount ? (parseInt(data.badgeCount, 10) || 1) : 1,
+        }
+      },
+      apns: {
+        payload: {
+          aps: {
+            sound: 'default',
+            badge: data && data.badgeCount ? (parseInt(data.badgeCount, 10) || 1) : 1,
+          }
+        }
+      }
+    };
+    const resp = await admin.messaging().sendEachForMulticast(message);
+    return { sent: resp.successCount || 0, failed: resp.failureCount || 0 };
+  } catch (err) {
+    console.warn('FCM Push Error (non-critical):', err.message);
+    return { sent: 0, error: err.message };
+  }
+}
+
+// دالة إرسال إشعار لمستخدم أو فئة مستهدفة (v6.0 / v8.5)
 async function sendNotification(userId, txId, title, purpose, message, type = 'INFO', targetType = 'TARGET_USER', targetId = null, senderId = 'SYSTEM', senderName = 'النظام') {
   try {
     const notifId = 'NOTIF-' + crypto.randomUUID().slice(0, 8);
@@ -236,8 +310,38 @@ async function sendNotification(userId, txId, title, purpose, message, type = 'I
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, FALSE, NOW(), $8, $9, $10, $11, '[]'::jsonb)`,
       [notifId, finalTargetId || 'ALL', txId, title, purpose || 'إشعار', message, type, finalTargetType, finalTargetId, senderId, senderName]
     );
+    if (finalTargetId && finalTargetId !== 'ALL') {
+      sendFcmPushToUsers([finalTargetId], {
+        title,
+        body: message,
+        data: { notification_id: notifId, transaction_id: txId || '', type: type || 'INFO' }
+      }).catch(() => {});
+    }
   } catch (e) {
     console.warn('Send Notification Warning:', e.message);
+  }
+}
+
+// دالة التحقق من وجود تنبيه غير مقروء لمنع التكرار (Prevent 99+ Spam)
+async function hasUnreadNotificationForUser(userId, title) {
+  try {
+    if (!userId || !title) return false;
+    const res = await pool.query(
+      `SELECT 1 FROM notifications n
+       WHERE n.title = $1
+         AND (n.user_id = $2 OR (n.target_type = 'TARGET_USER' AND n.target_id = $2))
+         AND n.is_read = FALSE
+         AND NOT (COALESCE(n.read_by, '[]'::jsonb) @> jsonb_build_array($2::text))
+         AND NOT EXISTS (
+           SELECT 1 FROM notification_reads nr
+           WHERE nr.notification_id = n.notification_id AND nr.user_id = $2
+         )
+       LIMIT 1`,
+      [title, userId]
+    );
+    return res.rows.length > 0;
+  } catch (_) {
+    return false;
   }
 }
 
@@ -347,8 +451,8 @@ async function checkAndTriggerOverdueAlerts(wheelId, currentMileage, submitterUs
         const alertPurpose = 'استحقاق صيانة دورية';
         const alertMessage = `تنبيه استحقاق صيانة: العجلة رقم [${wheelId}] تجاوزت المسافة الافتراضية المحددة لصيانة [${categoryName}] (العداد الحالي: [${curKm}] كم / المستحق: [${dueKm}] كم)، يرجى فحصها وإجراء الصيانة اللازمة.`;
 
-        // إرسال للمستخدم مقدم المعاملة
-        if (submitterUserId) {
+        // إرسال للمستخدم مقدم المعاملة (مع منع التكرار غير المقروء)
+        if (submitterUserId && !(await hasUnreadNotificationForUser(submitterUserId, alertTitle))) {
           await sendNotification(
             submitterUserId,
             excludeTxId,
@@ -363,9 +467,9 @@ async function checkAndTriggerOverdueAlerts(wheelId, currentMileage, submitterUs
           );
         }
 
-        // إرسال لمسؤول القسم التابع له العجلة
+        // إرسال لمسؤول القسم التابع له العجلة (مع منع التكرار غير المقروء)
         for (const headId of deptHeadIds) {
-          if (headId !== submitterUserId) {
+          if (headId !== submitterUserId && !(await hasUnreadNotificationForUser(headId, alertTitle))) {
             await sendNotification(
               headId,
               excludeTxId,
@@ -381,7 +485,7 @@ async function checkAndTriggerOverdueAlerts(wheelId, currentMileage, submitterUs
           }
         }
 
-        // إرسال لإدارة النظام (ADMIN & MANAGEMENT) - v7.0
+        // إرسال لإدارة النظام (ADMIN & MANAGEMENT) - v7.0 (مع منع التكرار غير المقروء)
         try {
           const adminUsersRes = await pool.query(
             `SELECT user_id FROM users 
@@ -389,7 +493,7 @@ async function checkAndTriggerOverdueAlerts(wheelId, currentMileage, submitterUs
                AND is_active = TRUE AND (is_deleted = FALSE OR is_deleted IS NULL)`
           );
           for (const adm of adminUsersRes.rows) {
-            if (adm.user_id !== submitterUserId && !deptHeadIds.includes(adm.user_id)) {
+            if (adm.user_id !== submitterUserId && !deptHeadIds.includes(adm.user_id) && !(await hasUnreadNotificationForUser(adm.user_id, alertTitle))) {
               await sendNotification(
                 adm.user_id,
                 excludeTxId,
@@ -893,16 +997,18 @@ app.post(['/api/auditor/transactions/:id/review', '/api/transactions/:id/review'
       }
 
       const newStatus = action === 'RETURN_FOR_EDIT' ? 'IN_PROGRESS' : 'REJECTED_AUDITOR';
+      const isLockedVal = action === 'RETURN_FOR_EDIT' ? false : true;
       const updRes = await pool.query(
         `UPDATE transactions 
          SET status = $1, 
              auditor_note = $2, 
+             is_locked = $3,
              audited_by_auditor_at = NOW(), 
-             updated_by = $3, 
+             updated_by = $4, 
              updated_at = NOW() 
-         WHERE transaction_id = $4 
+         WHERE transaction_id = $5 
          RETURNING *`,
-        [newStatus, finalNote, actor.id || actor.user_id, txId]
+        [newStatus, finalNote, isLockedVal, actor.id || actor.user_id, txId]
       );
 
       // إشعار لمقدم المعاملة
@@ -1067,6 +1173,33 @@ app.post(['/api/admin/transactions/:id/review', '/api/management/transactions/:i
       await logAudit('ADMIN_REJECT', 'transactions', txId, actor.id || actor.user_id, actor.full_name, { note: finalNote });
       return res.json({ success: true, message: 'تم رفض المعاملة وإشعار المستخدم بالسبب', transaction: updRes.rows[0] });
 
+    } else if (action === 'RETURN_FOR_EDIT' || action === 'RETURNED_FOR_EDIT') {
+      if (!finalNote) {
+        return res.status(400).json({ error: 'يجب كتابة ملاحظة توضح سبب إعادة المعاملة للتعديل.' });
+      }
+      const updRes = await pool.query(
+        `UPDATE transactions 
+         SET status = 'IN_PROGRESS', 
+             admin_note = $1, 
+             is_locked = FALSE, 
+             updated_by = $2, 
+             updated_at = NOW() 
+         WHERE transaction_id = $3 
+         RETURNING *`,
+        [finalNote, actor.id || actor.user_id, txId]
+      );
+
+      await sendNotification(
+        tx.user_id,
+        txId,
+        'إعادة المعاملة للتعديل من الإدارة ⚠️',
+        'إعادة للتعديل',
+        `أعادت الإدارة معاملة العجلة [${tx.wheel_id}] للتعديل مع الملاحظة التالية: "${finalNote}".`
+      );
+
+      await logAudit('ADMIN_RETURN_FOR_EDIT', 'transactions', txId, actor.id || actor.user_id, actor.full_name, { note: finalNote });
+      return res.json({ success: true, message: 'تمت إعادة المعاملة لمقدم الطلب للتعديل', transaction: updRes.rows[0] });
+
     } else {
       return res.status(400).json({ error: 'إجراء الاعتماد الإداري غير صالح' });
     }
@@ -1077,20 +1210,34 @@ app.post(['/api/admin/transactions/:id/review', '/api/management/transactions/:i
 });
 
 // ==============================================================================
-// 6.1 التعديل الشامل للمعاملات (Full Transaction Edit - Admin & Management Only)
+// 6.1 التعديل الشامل وتعديل المعاملات المُرجعة (Full Edit + Returned For Edit Resubmit)
 // ==============================================================================
-app.put(['/api/transactions/:id', '/api/admin/transactions/:id'], authenticateToken, async (req, res) => {
+app.put(['/api/transactions/:id', '/api/admin/transactions/:id', '/api/maintenance/:id'], authenticateToken, async (req, res) => {
   try {
     const actor = req.user;
     const actorRole = (actor.role || '').toUpperCase();
-    if (!isManagementOrAdmin(actorRole)) {
-      return res.status(403).json({ error: 'عذراً، صلاحية التعديل الشامل للمعاملات محصورة بالإدارة (MANAGEMENT) ومدير النظام (ADMIN).' });
-    }
+    const actorId = actor.id || actor.user_id;
 
     const txId = req.params.id;
-    const existingRes = await pool.query('SELECT * FROM transactions WHERE transaction_id = $1', [txId]);
+    const existingRes = await pool.query('SELECT * FROM transactions WHERE transaction_id = $1 AND (is_deleted = FALSE OR is_deleted IS NULL)', [txId]);
     if (existingRes.rows.length === 0) {
       return res.status(404).json({ error: 'المعاملة غير موجودة' });
+    }
+    const existingTx = existingRes.rows[0];
+    const currentStatus = (existingTx.status || '').toUpperCase();
+    const isReturnedStatus = ['IN_PROGRESS', 'RETURNED_FOR_EDIT', 'RETURN_FOR_EDIT'].includes(currentStatus);
+    const isAdmin = isManagementOrAdmin(actorRole);
+    const isOwner = String(existingTx.user_id || '') === String(actorId || '') || String(existingTx.created_by || '') === String(actorId || '');
+    let isDeptHeadOwner = false;
+    if (actorRole === 'DEPARTMENT_HEAD') {
+      const actorDept = actor.assigned_department_id || actor.department_id;
+      isDeptHeadOwner = Boolean(actorDept && (existingTx.department_id === actorDept));
+    }
+
+    if (!isAdmin && !(isReturnedStatus && (isOwner || isDeptHeadOwner))) {
+      return res.status(403).json({
+        error: 'عذراً، لا يمكنك تعديل هذه المعاملة إلا إذا كانت بحالة (إعادة للتعديل) وكنت مقدم الطلب.'
+      });
     }
 
     const {
@@ -1106,19 +1253,23 @@ app.put(['/api/transactions/:id', '/api/admin/transactions/:id'], authenticateTo
       department_id,
       vehicle_images,
       receipt_images,
-      receipt_image
+      receipt_image,
+      resubmit
     } = req.body;
 
     const finalMileage = parseInt(mileage !== undefined ? mileage : current_km, 10);
+    if (!isNaN(finalMileage) && (finalMileage < 0 || finalMileage > 10000000)) {
+      return res.status(400).json({ error: 'قراءة العداد يجب أن تكون رقماً موجباً لا يتجاوز 10,000,000 كم' });
+    }
     const finalCost = parseFloat(cost !== undefined ? cost : maintenance_price);
-    const finalVehImages = vehicle_images ? (typeof vehicle_images === 'string' ? vehicle_images : JSON.stringify(vehicle_images)) : undefined;
-    const finalReceiptImages = receipt_images ? (typeof receipt_images === 'string' ? receipt_images : JSON.stringify(receipt_images)) : undefined;
+    const finalVehImages = vehicle_images !== undefined ? (typeof vehicle_images === 'string' ? vehicle_images : JSON.stringify(vehicle_images)) : undefined;
+    const finalReceiptImages = receipt_images !== undefined ? (typeof receipt_images === 'string' ? receipt_images : JSON.stringify(receipt_images)) : undefined;
 
     const updateFields = [];
     const values = [];
     let idx = 1;
 
-    if (wheel_id !== undefined) {
+    if (wheel_id !== undefined && isAdmin) {
       updateFields.push(`wheel_id = $${idx++}`);
       values.push(wheel_id);
       updateFields.push(`vehicle_numbers = $${idx++}::jsonb`);
@@ -1132,7 +1283,7 @@ app.put(['/api/transactions/:id', '/api/admin/transactions/:id'], authenticateTo
       updateFields.push(`mileage = $${idx++}`);
       values.push(finalMileage);
     }
-    if (!isNaN(finalCost)) {
+    if (!isNaN(finalCost) && isAdmin) {
       updateFields.push(`cost = $${idx++}`);
       values.push(finalCost);
     }
@@ -1140,11 +1291,22 @@ app.put(['/api/transactions/:id', '/api/admin/transactions/:id'], authenticateTo
       updateFields.push(`description = $${idx++}`);
       values.push(notes !== undefined ? notes : description);
     }
-    if (status !== undefined) {
+
+    // تحديد الحالة الجديدة: إعادة المعاملة لمسار الاعتماد تلقائياً عند تعديل معاملة مُرجَعة
+    let nextStatus = undefined;
+    if (!isAdmin || (isReturnedStatus && resubmit === true)) {
+      const wasReturnedByAdmin = Boolean(existingTx.admin_note && existingTx.admin_note.trim() && existingTx.audited_by_auditor_at);
+      nextStatus = wasReturnedByAdmin ? 'PENDING_ADMIN' : 'PENDING_AUDITOR';
+      updateFields.push(`status = $${idx++}`);
+      values.push(nextStatus);
+      updateFields.push(`is_locked = TRUE`);
+    } else if (status !== undefined && isAdmin) {
+      nextStatus = status;
       updateFields.push(`status = $${idx++}`);
       values.push(status);
     }
-    if (department_id !== undefined) {
+
+    if (department_id !== undefined && isAdmin) {
       updateFields.push(`department_id = $${idx++}`);
       values.push(department_id);
     }
@@ -1159,11 +1321,14 @@ app.put(['/api/transactions/:id', '/api/admin/transactions/:id'], authenticateTo
     if (receipt_image !== undefined) {
       updateFields.push(`receipt_image = $${idx++}`);
       values.push(receipt_image);
+    } else if (Array.isArray(receipt_images)) {
+      updateFields.push(`receipt_image = $${idx++}`);
+      values.push(receipt_images.length > 0 ? receipt_images[0] : null);
     }
 
     updateFields.push(`updated_at = NOW()`);
     updateFields.push(`updated_by = $${idx++}`);
-    values.push(actor.id || actor.user_id);
+    values.push(actorId);
 
     values.push(txId);
     const updateQuery = `
@@ -1173,26 +1338,62 @@ app.put(['/api/transactions/:id', '/api/admin/transactions/:id'], authenticateTo
       RETURNING *
     `;
     const updatedRes = await pool.query(updateQuery, values);
+    const updatedRow = updatedRes.rows[0];
 
-    if (!isNaN(finalMileage) && finalMileage > 0 && updatedRes.rows.length > 0) {
+    if (!isNaN(finalMileage) && finalMileage > 0 && updatedRow) {
       try {
-        const row = updatedRes.rows[0];
-        await pool.query('UPDATE vehicles SET current_km = $1, updated_at = NOW() WHERE (plate_number = $2 OR vehicle_id = $2) AND (current_km < $1 OR current_km IS NULL)', [finalMileage, row.wheel_id]);
-        await checkAndTriggerOverdueAlerts(row.wheel_id, finalMileage, row.user_id, row.department_id);
+        await pool.query('UPDATE vehicles SET current_km = $1, updated_at = NOW() WHERE (plate_number = $2 OR vehicle_id = $2) AND (current_km < $1 OR current_km IS NULL)', [finalMileage, updatedRow.wheel_id]);
+        await checkAndTriggerOverdueAlerts(updatedRow.wheel_id, finalMileage, updatedRow.user_id, updatedRow.department_id, txId);
       } catch (e) {}
     }
 
-    await logAudit('FULL_TRANSACTION_EDIT', 'transactions', txId, actor.id || actor.user_id, actor.full_name || actor.username, req.body);
+    // إرسال إشعار فوري للجهة المعنية بعد إعادة إرسال المعاملة المعدّلة
+    if (nextStatus === 'PENDING_AUDITOR' && isReturnedStatus) {
+      try {
+        const auditors = await pool.query(`SELECT user_id FROM users WHERE UPPER(role) = 'AUDITOR' AND is_active = TRUE AND (is_deleted = FALSE OR is_deleted IS NULL)`);
+        for (const aud of auditors.rows) {
+          await sendNotification(
+            aud.user_id,
+            txId,
+            'معاملة معدّلة بانتظار التدقيق ✏️',
+            'تدقيق وصولات',
+            `قام (${actor.full_name || actor.username}) بتعديل وإعادة إرسال معاملة العجلة [${updatedRow.wheel_id}] بانتظار التدقيق.`
+          );
+        }
+      } catch (_) {}
+    } else if (nextStatus === 'PENDING_ADMIN' && isReturnedStatus) {
+      try {
+        const managers = await pool.query(`SELECT user_id FROM users WHERE UPPER(role) IN ('ADMIN', 'MANAGEMENT') AND is_active = TRUE AND (is_deleted = FALSE OR is_deleted IS NULL)`);
+        for (const adm of managers.rows) {
+          await sendNotification(
+            adm.user_id,
+            txId,
+            'معاملة معدّلة بانتظار الاعتماد المالي ✏️',
+            'اعتماد الإدارة',
+            `تم تعديل وإعادة إرسال معاملة العجلة [${updatedRow.wheel_id}] وهي بانتظار الاعتماد المالي والإداري.`
+          );
+        }
+      } catch (_) {}
+    }
+
+    await logAudit(isAdmin ? 'FULL_TRANSACTION_EDIT' : 'RETURNED_TRANSACTION_RESUBMIT', 'transactions', txId, actorId, actor.full_name || actor.username, {
+      wheel_id: updatedRow.wheel_id,
+      category: updatedRow.category,
+      mileage: updatedRow.mileage,
+      status: updatedRow.status
+    });
 
     res.json({
       success: true,
-      message: 'تم إجراء التعديل الشامل للمعاملة بنجاح ✏️',
-      transaction: updatedRes.rows[0],
-      data: updatedRes.rows[0]
+      message: isReturnedStatus && !isAdmin
+        ? 'تم حفظ التعديلات وإعادة إرسال المعاملة للمراجعة بنجاح ✅'
+        : 'تم إجراء التعديل الشامل للمعاملة بنجاح ✏️',
+      transaction: updatedRow,
+      data: updatedRow
     });
   } catch (err) {
     console.error('Full Edit Error:', err);
-    res.status(500).json({ error: 'فشل التعديل الشامل للمعاملة', details: err.message });
+    res.status(500).json({ error: 'فشل تعديل المعاملة', details: err.message });
   }
 });
 
@@ -1816,7 +2017,7 @@ app.get(['/api/reports/vehicles-summary', '/api/vehicles/fleet-summary'], authen
         v.department_id,
         COALESCE(d.name, 'غير محدد') as department_name,
         COALESCE(MAX(t.mileage), v.current_km, 0) as highest_km,
-        COALESCE(SUM(CASE WHEN t.status = 'AUDITED' THEN t.cost ELSE 0 END), 0) as total_maintenance_cost,
+        COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(t.status, ''))) IN ('AUDITED', 'APPROVED', 'FINAL_APPROVED', 'معتمد نهائياً', 'معتمد نهائيا', 'معتمد') THEN t.cost ELSE 0 END), 0) as total_maintenance_cost,
         MAX(t.created_at) as last_maintenance_date,
         COUNT(t.id) as transaction_count
       FROM vehicles v
@@ -1852,10 +2053,36 @@ app.get('/api/reports/vehicle-history', authenticateToken, async (req, res) => {
 
     // تحقق من تبعية العجلة لقسم المستخدم أو مسؤول القسم (Strict Fleet Isolation - Axis 2)
     if (actorRole === 'USER' || actorRole === 'DEPARTMENT_HEAD') {
-      const userDept = actor.assigned_department_id || actor.department_id;
-      const vehCheck = await pool.query('SELECT department_id FROM vehicles WHERE (plate_number = $1 OR vehicle_id = $1) AND (is_deleted = FALSE OR is_deleted IS NULL)', [wheel_id.trim()]);
-      if (vehCheck.rows.length > 0 && vehCheck.rows[0].department_id !== userDept) {
-        return res.status(403).json({ error: 'عذراً، لا يمكنك استعراض تقرير عجلة تابعة لقسم آخر' });
+      let deptId = actor.assigned_department_id || actor.department_id;
+      let deptName = actor.department_name || actor.department;
+      if (!deptId || !deptName) {
+        try {
+          const uRes = await pool.query(
+            `SELECT u.department_id, u.assigned_department_id, d.name FROM users u LEFT JOIN departments d ON u.department_id = d.department_id WHERE u.user_id = $1`,
+            [actor.id || actor.user_id]
+          );
+          if (uRes.rows.length > 0) {
+            deptId = deptId || uRes.rows[0].assigned_department_id || uRes.rows[0].department_id;
+            deptName = deptName || uRes.rows[0].name;
+          }
+        } catch (_) {}
+      }
+      const vehCheck = await pool.query(
+        `SELECT v.department_id, COALESCE(d.name, v.department_name, v.department_id) as dept_name
+         FROM vehicles v
+         LEFT JOIN departments d ON (v.department_id = d.department_id OR LOWER(v.department_id) = LOWER(d.name))
+         WHERE (v.plate_number = $1 OR v.vehicle_id = $1) AND (v.is_deleted = FALSE OR v.is_deleted IS NULL)`,
+        [wheel_id.trim()]
+      );
+      if (vehCheck.rows.length > 0) {
+        const vDept = String(vehCheck.rows[0].department_id || '').trim().toLowerCase();
+        const vName = String(vehCheck.rows[0].dept_name || '').trim().toLowerCase();
+        const uDept = String(deptId || '').trim().toLowerCase();
+        const uName = String(deptName || '').trim().toLowerCase();
+        const matched = (uDept && (vDept === uDept || vName === uDept)) || (uName && (vDept === uName || vName === uName));
+        if (!matched) {
+          return res.status(403).json({ error: 'عذراً، لا يمكنك استعراض تقرير عجلة تابعة لقسم آخر' });
+        }
       }
     }
 
@@ -1909,14 +2136,71 @@ app.get('/api/reports/vehicle-history', authenticateToken, async (req, res) => {
   }
 });
 
-// تقرير الصيانة التجميعي للأدمن والإدارة حسب العجلة ونوع الصيانة (Axis 2 - Vehicle Category Summary Report)
+// تقرير مصاريف الشهر المعتمدة نهائياً حسب القسم والدور
+app.get('/api/reports/monthly-expenses', authenticateToken, async (req, res) => {
+  try {
+    const actor = req.user;
+    const actorRole = (actor.role || '').toUpperCase();
+    const actorId = actor.id || actor.user_id;
+    const params = [];
+    let whereClause = `
+      WHERE (t.is_deleted = FALSE OR t.is_deleted IS NULL)
+        AND UPPER(TRIM(COALESCE(t.status, ''))) IN ('AUDITED', 'APPROVED', 'FINAL_APPROVED', 'معتمد نهائياً', 'معتمد نهائيا', 'معتمد')
+        AND TO_CHAR(COALESCE(t.audited_at, t.updated_at, t.created_at), 'YYYY-MM') = TO_CHAR(NOW(), 'YYYY-MM')
+    `;
+
+    if (actorRole === 'USER') {
+      params.push(actorId);
+      whereClause += ` AND (t.user_id = $${params.length} OR t.created_by = $${params.length})`;
+    } else if (actorRole === 'DEPARTMENT_HEAD') {
+      let deptId = actor.assigned_department_id || actor.department_id;
+      let deptName = actor.department_name || actor.department;
+      if (!deptId || !deptName) {
+        try {
+          const uRes = await pool.query(
+            `SELECT u.department_id, u.assigned_department_id, d.name FROM users u LEFT JOIN departments d ON u.department_id = d.department_id WHERE u.user_id = $1`,
+            [actorId]
+          );
+          if (uRes.rows.length > 0) {
+            deptId = deptId || uRes.rows[0].assigned_department_id || uRes.rows[0].department_id;
+            deptName = deptName || uRes.rows[0].name;
+          }
+        } catch (_) {}
+      }
+      params.push(deptId || '');
+      params.push(deptName || '');
+      whereClause += ` AND (
+        t.department_id = $${params.length - 1}
+        OR t.department_id = $${params.length}
+        OR LOWER(COALESCE(d.name, '')) = LOWER($${params.length})
+        OR t.wheel_id IN (SELECT plate_number FROM vehicles WHERE (department_id = $${params.length - 1} OR department_id = $${params.length} OR LOWER(department_name) = LOWER($${params.length})) AND is_deleted = FALSE)
+      )`;
+    }
+
+    const r = await pool.query(
+      `SELECT COALESCE(SUM(COALESCE(t.cost, 0)), 0) as monthly_expenses, COUNT(*) as count
+       FROM transactions t
+       LEFT JOIN departments d ON t.department_id = d.department_id
+       ${whereClause}`,
+      params
+    );
+
+    res.json({
+      success: true,
+      monthly_expenses: parseFloat(r.rows[0]?.monthly_expenses || 0) || 0,
+      count: parseInt(r.rows[0]?.count || 0, 10) || 0,
+    });
+  } catch (err) {
+    res.status(500).json({ error: 'فشل حساب مصاريف الشهر', details: err.message });
+  }
+});
+
+// تقرير الصيانة التجميعي حسب العجلة ونوع الصيانة مع تطبيق عزل الأقسام (Axis 2 - Vehicle Category Summary Report)
 app.get(['/api/reports/vehicle-category-summary', '/api/reports/vehicle-categories-summary'], authenticateToken, async (req, res) => {
   try {
     const actor = req.user;
     const actorRole = (actor.role || '').toUpperCase();
-    if (!isManagementOrAdmin(actorRole)) {
-      return res.status(403).json({ error: 'تقرير الصيانة التجميعي متاح حصرياً لمدير النظام والإدارة العامة' });
-    }
+    const actorId = actor.id || actor.user_id;
 
     const { format, wheel_id, category } = req.query;
 
@@ -1930,7 +2214,7 @@ app.get(['/api/reports/vehicle-category-summary', '/api/reports/vehicle-categori
         MAX(COALESCE(t.mileage, 0)) as last_service_km,
         MAX(COALESCE(t.mileage, 0)) + COALESCE(mc.default_replacement_km, 5000) as due_km,
         MAX(t.created_at) as last_service_date,
-        COALESCE(SUM(t.cost), 0) as total_spent_for_category,
+        COALESCE(SUM(CASE WHEN UPPER(TRIM(COALESCE(t.status, ''))) IN ('AUDITED', 'APPROVED', 'FINAL_APPROVED', 'معتمد نهائياً', 'معتمد نهائيا', 'معتمد') THEN COALESCE(t.cost, 0) ELSE 0 END), 0) as total_spent_for_category,
         COUNT(t.id) as transactions_count
       FROM transactions t
       LEFT JOIN vehicles v ON (v.plate_number = t.wheel_id OR v.vehicle_id = t.wheel_id OR t.vehicle_numbers::text LIKE '%' || v.plate_number || '%')
@@ -1939,6 +2223,34 @@ app.get(['/api/reports/vehicle-category-summary', '/api/reports/vehicle-categori
       WHERE (t.is_deleted = FALSE OR t.is_deleted IS NULL)
     `;
     const params = [];
+
+    if (actorRole === 'USER') {
+      params.push(actorId);
+      query += ` AND (t.user_id = $${params.length} OR t.created_by = $${params.length})`;
+    } else if (actorRole === 'DEPARTMENT_HEAD') {
+      let deptId = actor.assigned_department_id || actor.department_id;
+      let deptName = actor.department_name || actor.department;
+      if (!deptId || !deptName) {
+        try {
+          const uRes = await pool.query(
+            `SELECT u.department_id, u.assigned_department_id, d.name FROM users u LEFT JOIN departments d ON u.department_id = d.department_id WHERE u.user_id = $1`,
+            [actorId]
+          );
+          if (uRes.rows.length > 0) {
+            deptId = deptId || uRes.rows[0].assigned_department_id || uRes.rows[0].department_id;
+            deptName = deptName || uRes.rows[0].name;
+          }
+        } catch (_) {}
+      }
+      params.push(deptId || '');
+      params.push(deptName || '');
+      query += ` AND (
+        COALESCE(v.department_id, t.department_id) = $${params.length - 1}
+        OR COALESCE(v.department_id, t.department_id) = $${params.length}
+        OR LOWER(COALESCE(d.name, '')) = LOWER($${params.length})
+        OR LOWER(COALESCE(d.department_id, '')) = LOWER($${params.length - 1})
+      )`;
+    }
 
     if (wheel_id) {
       params.push(wheel_id.trim());
@@ -2103,11 +2415,11 @@ app.delete(['/api/categories/:id', '/api/maintenance-categories/:id', '/api/admi
 app.post(['/api/admin/categories/delete', '/api/categories/delete', '/api/admin/categories/:id/delete'], authenticateToken, handleCategoryDelete);
 
 // ==============================================================================
-// 11. مركز وإدارة الإشعارات الفورية والموجهة (Notifications Center API)
+// 11. مركز وإدارة الإشعارات الفورية والموجهة وسجل القراءة (Notifications Center API)
 // ==============================================================================
 
-// إرسال إشعار موجه أو تعميم
-app.post('/api/notifications', authenticateToken, async (req, res) => {
+// إرسال إشعار موجه أو تعميم (مع إرسال FCM Push للمستهدفين)
+app.post(['/api/notifications', '/api/notifications/send'], authenticateToken, async (req, res) => {
   try {
     const actor = req.user;
     const actorRole = (actor.role || '').toUpperCase();
@@ -2115,13 +2427,20 @@ app.post('/api/notifications', authenticateToken, async (req, res) => {
       return res.status(403).json({ error: 'غير مخول بإرسال الإشعارات' });
     }
 
-    const { title, message, target_type, target_id } = req.body;
-    if (!title || !message) {
+    const { title, message, target_type, target_id, type } = req.body;
+    if (!title || !String(title).trim() || !message || !String(message).trim()) {
       return res.status(400).json({ error: 'عنوان الإشعار ونص الرسالة مطلوبان' });
     }
 
-    const finalTargetType = target_type || 'TARGET_ALL';
-    let finalTargetId = target_id || null;
+    const rawTargetType = String(target_type || 'TARGET_ALL').trim().toUpperCase();
+    let finalTargetType = 'TARGET_ALL';
+    if (rawTargetType === 'TARGET_DEPARTMENT' || rawTargetType === 'DEPARTMENT') {
+      finalTargetType = 'TARGET_DEPARTMENT';
+    } else if (rawTargetType === 'TARGET_USER' || rawTargetType === 'USER') {
+      finalTargetType = 'TARGET_USER';
+    }
+
+    let finalTargetId = target_id ? String(target_id).trim() : null;
 
     if (actorRole === 'DEPARTMENT_HEAD') {
       if (finalTargetType === 'TARGET_ALL') {
@@ -2132,17 +2451,65 @@ app.post('/api/notifications', authenticateToken, async (req, res) => {
       }
     }
 
+    if (finalTargetType === 'TARGET_DEPARTMENT' && !finalTargetId) {
+      return res.status(400).json({ error: 'يرجى تحديد القسم المستهدف' });
+    }
+    if (finalTargetType === 'TARGET_USER' && !finalTargetId) {
+      return res.status(400).json({ error: 'يرجى تحديد معرف المستخدم المستهدف' });
+    }
+
+    // حل معرّفات المستخدمين المستهدفين بدقة وإرسال FCM
+    let recipientIds = [];
+    try {
+      if (finalTargetType === 'TARGET_ALL') {
+        const uRes = await pool.query(`SELECT user_id FROM users WHERE is_active = TRUE AND (is_deleted = FALSE OR is_deleted IS NULL)`);
+        recipientIds = uRes.rows.map(u => u.user_id);
+      } else if (finalTargetType === 'TARGET_DEPARTMENT') {
+        let deptId = finalTargetId;
+        let deptName = finalTargetId;
+        const dRes = await pool.query(
+          `SELECT department_id, name FROM departments WHERE department_id = $1 OR LOWER(name) = LOWER($1) LIMIT 1`,
+          [finalTargetId]
+        );
+        if (dRes.rows.length > 0) {
+          deptId = dRes.rows[0].department_id;
+          deptName = dRes.rows[0].name;
+          finalTargetId = deptId;
+        }
+        const uRes = await pool.query(
+          `SELECT user_id FROM users
+           WHERE (department_id = $1 OR assigned_department_id = $1 OR LOWER(department_id) = LOWER($2) OR LOWER(assigned_department_id) = LOWER($2))
+             AND is_active = TRUE AND (is_deleted = FALSE OR is_deleted IS NULL)`,
+          [deptId, deptName]
+        );
+        recipientIds = uRes.rows.map(u => u.user_id);
+      } else if (finalTargetType === 'TARGET_USER') {
+        const uRes = await pool.query(
+          `SELECT user_id FROM users WHERE (user_id = $1 OR LOWER(username) = LOWER($1)) AND (is_deleted = FALSE OR is_deleted IS NULL) LIMIT 1`,
+          [finalTargetId]
+        );
+        if (uRes.rows.length === 0) {
+          return res.status(404).json({ error: `لم يتم العثور على مستخدم بالمعرف (${finalTargetId})` });
+        }
+        finalTargetId = uRes.rows[0].user_id;
+        recipientIds = [finalTargetId];
+      }
+    } catch (lookupErr) {
+      console.warn('Notification Target Lookup Warning:', lookupErr.message);
+    }
+
     const notifId = 'NOTIF-' + crypto.randomUUID().slice(0, 8);
     const r = await pool.query(
       `INSERT INTO notifications (
-        notification_id, title, message, target_type, target_id,
+        notification_id, title, message, type, target_type, target_id,
         sender_id, sender_name, user_id, is_read, read_by, created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, '[]'::jsonb, NOW())
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, FALSE, '[]'::jsonb, NOW())
       RETURNING *`,
       [
         notifId,
-        title.trim(),
-        message.trim(),
+        String(title).trim(),
+        String(message).trim(),
+        String(type || 'ADMIN_BROADCAST'),
         finalTargetType,
         finalTargetId,
         actor.id || actor.user_id,
@@ -2151,9 +2518,22 @@ app.post('/api/notifications', authenticateToken, async (req, res) => {
       ]
     );
 
+    // إرسال إشعار فوري عبر FCM للخلفية وشاشة القفل
+    const fcmResult = await sendFcmPushToUsers(recipientIds, {
+      title: String(title).trim(),
+      body: String(message).trim(),
+      data: {
+        notification_id: notifId,
+        type: String(type || 'ADMIN_BROADCAST'),
+        target_type: finalTargetType
+      }
+    });
+
     res.json({
       success: true,
-      message: 'تم إرسال الإشعار بنجاح 🔔',
+      message: `تم إرسال الإشعار بنجاح (${recipientIds.length} مستخدم) 🔔`,
+      recipients_count: recipientIds.length,
+      fcm: fcmResult,
       notification: r.rows[0],
       data: r.rows[0]
     });
@@ -2163,7 +2543,7 @@ app.post('/api/notifications', authenticateToken, async (req, res) => {
   }
 });
 
-// استعلام قائمة الإشعارات مع تطبيق العزل الصارم حسب القسم والدور الوظيفي
+// استعلام قائمة الإشعارات مع تطبيق العزل الصارم + سجل القراءة لكل مستخدم
 app.get('/api/notifications', authenticateToken, async (req, res) => {
   try {
     const actor = req.user;
@@ -2177,7 +2557,7 @@ app.get('/api/notifications', authenticateToken, async (req, res) => {
         const uRes = await pool.query(
           `SELECT u.department_id, u.assigned_department_id, d.name 
            FROM users u 
-           LEFT JOIN departments d ON u.department_id = d.department_id 
+           LEFT JOIN departments d ON (u.department_id = d.department_id OR LOWER(u.department_id) = LOWER(d.name))
            WHERE u.user_id = $1`, 
           [userId]
         );
@@ -2192,20 +2572,16 @@ app.get('/api/notifications', authenticateToken, async (req, res) => {
     const params = [];
 
     if (isManagementOrAdmin(actorRole)) {
-      // المدير العام والإدارة: رؤية كافة الإشعارات بما فيها الاعتماد المالي وتنبيهات الاستحقاق
       query = `SELECT * FROM notifications ORDER BY created_at DESC LIMIT 150`;
     } else if (actorRole === 'DEPARTMENT_HEAD') {
-      // مسؤول القسم:
-      // 1. إشعارات موجهة له شخصياً أو لقسمه
-      // 2. حجب إشعارات الاعتماد المالي تماماً
-      // 3. حصر إشعارات استحقاق الصيانة بعجلات قسمه فقط
       params.push(userId, deptId || '', deptName || '');
       query = `
         SELECT n.* FROM notifications n
         WHERE (
           n.user_id = $1 
           OR (n.target_type = 'TARGET_USER' AND n.target_id = $1)
-          OR (n.target_type = 'TARGET_DEPARTMENT' AND (n.target_id = $2 OR n.target_id = $3))
+          OR n.target_type = 'TARGET_ALL'
+          OR (n.target_type = 'TARGET_DEPARTMENT' AND (n.target_id = $2 OR LOWER(COALESCE(n.target_id, '')) = LOWER($3)))
         )
         AND n.title NOT ILIKE '%الاعتماد المالي%'
         AND n.purpose NOT ILIKE '%اعتماد الإدارة%'
@@ -2213,21 +2589,21 @@ app.get('/api/notifications', authenticateToken, async (req, res) => {
           n.title NOT ILIKE '%استحقاق صيانة%'
           OR EXISTS (
             SELECT 1 FROM vehicles v 
-            WHERE (v.department_id = $2 OR v.department_id = $3 OR LOWER(v.department_name) = LOWER($3))
+            WHERE (v.department_id = $2 OR v.department_id = $3 OR LOWER(COALESCE(v.department_name, '')) = LOWER($3))
               AND (n.title ILIKE '%' || v.plate_number || '%' OR n.message ILIKE '%' || v.plate_number || '%')
-              AND v.is_deleted = FALSE
+              AND (v.is_deleted = FALSE OR v.is_deleted IS NULL)
           )
         )
         ORDER BY n.created_at DESC LIMIT 150
       `;
     } else if (actorRole === 'AUDITOR') {
-      // المدقق: إشعارات الوصولات بانتظار التدقيق والإشعارات الموجهة له
       params.push(userId);
       query = `
         SELECT * FROM notifications 
         WHERE (
           user_id = $1 
           OR (target_type = 'TARGET_USER' AND target_id = $1)
+          OR target_type = 'TARGET_ALL'
           OR title ILIKE '%تدقيق%'
           OR purpose ILIKE '%تدقيق%'
         )
@@ -2235,13 +2611,14 @@ app.get('/api/notifications', authenticateToken, async (req, res) => {
         ORDER BY created_at DESC LIMIT 150
       `;
     } else {
-      // الموظف الميداني (USER): إشعاراته الموجهة له فقط مع حجب الاعتماد المالي
-      params.push(userId);
+      params.push(userId, deptId || '', deptName || '');
       query = `
         SELECT * FROM notifications 
         WHERE (
           user_id = $1 
           OR (target_type = 'TARGET_USER' AND target_id = $1)
+          OR target_type = 'TARGET_ALL'
+          OR (target_type = 'TARGET_DEPARTMENT' AND (target_id = $2 OR LOWER(COALESCE(target_id, '')) = LOWER($3)))
         )
         AND title NOT ILIKE '%الاعتماد المالي%'
         AND purpose NOT ILIKE '%اعتماد الإدارة%'
@@ -2250,14 +2627,38 @@ app.get('/api/notifications', authenticateToken, async (req, res) => {
     }
 
     const result = await pool.query(query, params);
-    
-    // حساب المقروء للمستخدم
+    const notifIds = result.rows.map(r => r.notification_id).filter(Boolean);
+
+    // جلب سجلات القراءة لكل الإشعارات الظاهرة
+    const readsByNotif = {};
+    if (notifIds.length > 0) {
+      try {
+        const readsRes = await pool.query(
+          `SELECT nr.notification_id, nr.user_id, nr.read_at
+           FROM notification_reads nr
+           WHERE nr.notification_id = ANY($1::text[])`,
+          [notifIds]
+        );
+        for (const row of readsRes.rows) {
+          if (!readsByNotif[row.notification_id]) readsByNotif[row.notification_id] = [];
+          readsByNotif[row.notification_id].push(row.user_id);
+        }
+      } catch (_) {}
+    }
+
     const formatted = result.rows.map(n => {
       const readBy = Array.isArray(n.read_by) ? n.read_by : [];
-      const isReadByMe = n.is_read || readBy.includes(userId);
+      const nrUsers = readsByNotif[n.notification_id] || [];
+      const uniqueReaders = new Set([...readBy.map(String), ...nrUsers.map(String)]);
+      const isBroadcast = n.target_type === 'TARGET_ALL' || n.target_type === 'TARGET_DEPARTMENT';
+      const isReadByMe = isBroadcast
+        ? uniqueReaders.has(String(userId))
+        : (n.is_read || uniqueReaders.has(String(userId)));
       return {
         ...n,
-        is_read_by_me: isReadByMe
+        is_read: isReadByMe,
+        is_read_by_me: isReadByMe,
+        readers_count: uniqueReaders.size
       };
     });
 
@@ -2275,35 +2676,125 @@ app.get('/api/notifications', authenticateToken, async (req, res) => {
   }
 });
 
-app.post('/api/notifications/:id/read', authenticateToken, async (req, res) => {
+// تسجيل قراءة الإشعار من قبل المستخدم الحالي (Read Receipt + Per-User Read Status)
+const handleMarkNotificationRead = async (req, res) => {
   try {
-    const notifId = req.params.id;
+    const notifIdParam = req.params.id || req.body.notification_id;
     const userId = req.user.id || req.user.user_id;
+    if (!notifIdParam) {
+      return res.status(400).json({ error: 'معرف الإشعار مطلوب' });
+    }
+
+    const nRes = await pool.query(
+      `SELECT notification_id, target_type FROM notifications WHERE notification_id = $1 OR id::text = $1 LIMIT 1`,
+      [String(notifIdParam)]
+    );
+    const resolvedNotifId = nRes.rows.length > 0 ? nRes.rows[0].notification_id : String(notifIdParam);
+    const targetType = nRes.rows.length > 0 ? nRes.rows[0].target_type : 'TARGET_USER';
+
+    await pool.query(
+      `INSERT INTO notification_reads (notification_id, user_id, read_at)
+       VALUES ($1, $2, NOW())
+       ON CONFLICT (notification_id, user_id) DO NOTHING`,
+      [resolvedNotifId, String(userId)]
+    ).catch(() => {});
+
     await pool.query(
       `UPDATE notifications 
-       SET is_read = TRUE,
+       SET is_read = CASE WHEN COALESCE(target_type, 'TARGET_USER') = 'TARGET_USER' THEN TRUE ELSE is_read END,
            read_by = CASE 
-             WHEN read_by @> jsonb_build_array($2::text) THEN read_by 
-             ELSE read_by || jsonb_build_array($2::text) 
+             WHEN COALESCE(read_by, '[]'::jsonb) @> jsonb_build_array($2::text) THEN COALESCE(read_by, '[]'::jsonb)
+             ELSE COALESCE(read_by, '[]'::jsonb) || jsonb_build_array($2::text) 
            END
        WHERE notification_id = $1 OR id::text = $1`,
-      [notifId, userId]
+      [resolvedNotifId, String(userId)]
     );
-    res.json({ success: true, message: 'تم تحديث حالة القراءة' });
+    res.json({ success: true, message: 'تم تحديث حالة القراءة وتسجيل المشاهدة' });
   } catch (err) {
-    res.status(500).json({ error: 'فشل تحديث حالة الإشعار' });
+    res.status(500).json({ error: 'فشل تحديث حالة الإشعار', details: err.message });
+  }
+};
+
+app.post(['/api/notifications/:id/read', '/api/notifications/mark-read'], authenticateToken, handleMarkNotificationRead);
+
+// جلب قائمة المستخدمين الذين قرأوا الإشعار مع وقت القراءة (Read Receipts)
+app.get('/api/notifications/:id/readers', authenticateToken, async (req, res) => {
+  try {
+    const notifIdParam = req.params.id;
+    const nRes = await pool.query(
+      `SELECT notification_id, read_by FROM notifications WHERE notification_id = $1 OR id::text = $1 LIMIT 1`,
+      [String(notifIdParam)]
+    );
+    const resolvedNotifId = nRes.rows.length > 0 ? nRes.rows[0].notification_id : String(notifIdParam);
+    const fallbackIds = (nRes.rows.length > 0 && Array.isArray(nRes.rows[0].read_by))
+      ? nRes.rows[0].read_by.map(String)
+      : [];
+
+    const readersRes = await pool.query(
+      `SELECT nr.user_id,
+              COALESCE(u.full_name, u.username, nr.user_id) as full_name,
+              COALESCE(u.username, nr.user_id) as username,
+              COALESCE(u.role, 'USER') as role,
+              COALESCE(d.name, u.department_id, 'غير محدد') as department_name,
+              nr.read_at
+       FROM notification_reads nr
+       LEFT JOIN users u ON nr.user_id = u.user_id
+       LEFT JOIN departments d ON (u.department_id = d.department_id OR LOWER(u.department_id) = LOWER(d.name))
+       WHERE nr.notification_id = $1
+       ORDER BY nr.read_at DESC`,
+      [resolvedNotifId]
+    );
+
+    const readersMap = new Map();
+    for (const row of readersRes.rows) {
+      readersMap.set(String(row.user_id), row);
+    }
+
+    // دمج أي قراءات قديمة موجودة فقط في JSONB read_by
+    const missingIds = fallbackIds.filter(id => !readersMap.has(id));
+    if (missingIds.length > 0) {
+      const fbUsers = await pool.query(
+        `SELECT u.user_id, u.full_name, u.username, u.role, COALESCE(d.name, u.department_id, 'غير محدد') as department_name
+         FROM users u
+         LEFT JOIN departments d ON (u.department_id = d.department_id OR LOWER(u.department_id) = LOWER(d.name))
+         WHERE u.user_id = ANY($1::text[])`,
+        [missingIds]
+      );
+      for (const u of fbUsers.rows) {
+        readersMap.set(String(u.user_id), { ...u, read_at: null });
+      }
+    }
+
+    const readers = Array.from(readersMap.values());
+    res.json({
+      success: true,
+      notification_id: resolvedNotifId,
+      count: readers.length,
+      readers,
+      data: readers
+    });
+  } catch (err) {
+    console.error('Fetch Notification Readers Error:', err);
+    res.status(500).json({ error: 'فشل جلب قائمة مشاهدي الإشعار' });
   }
 });
 
 app.post('/api/notifications/read-all', authenticateToken, async (req, res) => {
   try {
-    const userId = req.user.id || req.user.user_id;
+    const userId = String(req.user.id || req.user.user_id);
+    const allNotifs = await pool.query(`SELECT notification_id FROM notifications`);
+    for (const row of allNotifs.rows) {
+      await pool.query(
+        `INSERT INTO notification_reads (notification_id, user_id, read_at) VALUES ($1, $2, NOW()) ON CONFLICT DO NOTHING`,
+        [row.notification_id, userId]
+      ).catch(() => {});
+    }
     await pool.query(
       `UPDATE notifications 
-       SET is_read = TRUE,
+       SET is_read = CASE WHEN COALESCE(target_type, 'TARGET_USER') = 'TARGET_USER' THEN TRUE ELSE is_read END,
            read_by = CASE 
-             WHEN read_by @> jsonb_build_array($1::text) THEN read_by 
-             ELSE read_by || jsonb_build_array($1::text) 
+             WHEN COALESCE(read_by, '[]'::jsonb) @> jsonb_build_array($1::text) THEN COALESCE(read_by, '[]'::jsonb)
+             ELSE COALESCE(read_by, '[]'::jsonb) || jsonb_build_array($1::text) 
            END`,
       [userId]
     );
@@ -2312,8 +2803,6 @@ app.post('/api/notifications/read-all', authenticateToken, async (req, res) => {
     res.status(500).json({ error: 'فشل تحديث الإشعارات' });
   }
 });
-
-
 
 // ==============================================================================
 // 11b. حذف الإشعارات (Admin Only) + FCM Token Registration
@@ -2328,12 +2817,13 @@ app.delete('/api/notifications/:id', authenticateToken, async (req, res) => {
     }
     const notifId = req.params.id;
     const result = await pool.query(
-      DELETE FROM notifications WHERE notification_id =  OR id::text =  RETURNING notification_id,
+      `DELETE FROM notifications WHERE notification_id = $1 OR id::text = $1 RETURNING notification_id`,
       [notifId]
     );
     if (result.rowCount === 0) {
       return res.status(404).json({ error: 'الإشعار غير موجود' });
     }
+    await pool.query(`DELETE FROM notification_reads WHERE notification_id = $1`, [result.rows[0].notification_id]).catch(() => {});
     res.json({ success: true, message: 'تم حذف الإشعار بنجاح' });
   } catch (err) {
     console.error('Delete Notification Error:', err);
@@ -2348,7 +2838,8 @@ app.delete('/api/notifications', authenticateToken, async (req, res) => {
     if (actorRole !== 'ADMIN' && actorRole !== 'MANAGEMENT') {
       return res.status(403).json({ error: 'حذف الإشعارات مقتصر على المدير العام فقط' });
     }
-    await pool.query(DELETE FROM notifications);
+    await pool.query(`DELETE FROM notification_reads`).catch(() => {});
+    await pool.query(`DELETE FROM notifications`);
     res.json({ success: true, message: 'تم حذف جميع الإشعارات بنجاح' });
   } catch (err) {
     console.error('Delete All Notifications Error:', err);
@@ -2357,14 +2848,13 @@ app.delete('/api/notifications', authenticateToken, async (req, res) => {
 });
 
 // تسجيل/تحديث FCM Token للمستخدم
-app.post('/api/users/:id/fcm-token', authenticateToken, async (req, res) => {
+app.post(['/api/users/:id/fcm-token', '/api/fcm-token'], authenticateToken, async (req, res) => {
   try {
-    const userId = req.params.id;
+    const userId = req.params.id || req.body.user_id || req.user.id || req.user.user_id;
     const { fcm_token } = req.body;
     if (!fcm_token) {
       return res.status(400).json({ error: 'fcm_token مطلوب' });
     }
-    // إضافة عمود fcm_token إن لم يكن موجوداً
     await pool.query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_token TEXT`).catch(() => {});
     await pool.query(
       `UPDATE users SET fcm_token = $1 WHERE user_id = $2`,
@@ -2376,52 +2866,6 @@ app.post('/api/users/:id/fcm-token', authenticateToken, async (req, res) => {
     res.status(500).json({ error: 'فشل تحديث رمز الجهاز' });
   }
 });
-
-// إرسال إشعار FCM Push عبر firebase-admin (يتطلب FIREBASE_SERVICE_ACCOUNT)
-async function sendFcmPushToUsers(targetUserIds, { title, body, data = {} }) {
-  try {
-    if (!process.env.FIREBASE_SERVICE_ACCOUNT) return;
-    // Lazy-init firebase-admin
-    if (!global._fbAdminInitialized) {
-      const admin = require('firebase-admin');
-      const serviceAccount = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-      admin.initializeApp({ credential: admin.credential.cert(serviceAccount) });
-      global._fbAdmin = admin;
-      global._fbAdminInitialized = true;
-    }
-    const admin = global._fbAdmin;
-
-    // جلب FCM tokens للمستخدمين المستهدفين
-    if (!targetUserIds || targetUserIds.length === 0) return;
-    const tokenRes = await pool.query(
-      SELECT fcm_token FROM users WHERE user_id = ANY(::text[]) AND fcm_token IS NOT NULL AND fcm_token != '',
-      [targetUserIds]
-    );
-    const tokens = tokenRes.rows.map(r => r.fcm_token).filter(Boolean);
-    if (tokens.length === 0) return;
-
-    const message = {
-      tokens,
-      notification: { title, body },
-      data: { ...data, click_action: 'FLUTTER_NOTIFICATION_CLICK' },
-      android: {
-        priority: 'high',
-        notification: {
-          channelId: 'wheel_fleet_channel_urgent_alert',
-          priority: 'max',
-          visibility: 'public',
-          sound: 'urgent_alert',
-        }
-      }
-    };
-    await admin.messaging().sendEachForMulticast(message);
-  } catch (err) {
-    console.warn('FCM Push Error (non-critical):', err.message);
-  }
-}
-
-// تصدير الدالة للاستخدام عند إنشاء المعاملات والإشعارات
-module.exports = { sendFcmPushToUsers };
 // ==============================================================================
 // 12. الحذف المنطقي وسلة المحذوفات (Soft Delete Pipeline)
 // ==============================================================================
@@ -2809,8 +3253,14 @@ app.get('/api/sync', authenticateToken, async (req, res) => {
       txQuery += ` AND (t.user_id = $${txParams.length} OR t.created_by = $${txParams.length})`;
     } else if (actorRole === 'DEPARTMENT_HEAD') {
       const dept = actor.assigned_department_id || actor.department_id;
-      txParams.push(dept);
-      txQuery += ` AND (t.department_id = $${txParams.length} OR LOWER(d.name) = LOWER($${txParams.length}))`;
+      const deptName = actor.department_name || actor.department || dept;
+      txParams.push(dept || '', deptName || '');
+      txQuery += ` AND (
+        t.department_id = $${txParams.length - 1}
+        OR t.department_id = $${txParams.length}
+        OR LOWER(COALESCE(d.name, '')) = LOWER($${txParams.length})
+        OR t.wheel_id IN (SELECT plate_number FROM vehicles WHERE (department_id = $${txParams.length - 1} OR department_id = $${txParams.length} OR LOWER(department_name) = LOWER($${txParams.length})) AND is_deleted = FALSE)
+      )`;
     }
     txQuery += ` ORDER BY t.created_at DESC LIMIT 1000`;
     const txs = await pool.query(txQuery, txParams);
